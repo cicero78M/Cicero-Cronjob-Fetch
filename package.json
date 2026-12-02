@@ -13,11 +13,17 @@
     "format": "prettier --write \"**/*.js\""
   },
   "overrides": {
-    "protobufjs": "7.6.6"
+    "protobufjs": "7.6.6",
+    "follow-redirects": "1.16.3",
+    "ws": "8.23.1",
+    "sharp": "0.35.6",
+    "uuid": "11.1.1",
+    "qs": "6.16.1",
+    "music-metadata": "11.16.1"
   },
   "dependencies": {
     "@whiskeysockets/baileys": "6.7.24",
-    "axios": "^1.6.0",
+    "axios": "1.21.1",
     "dotenv": "^16.5.0",
     "envalid": "^8.0.0",
     "ioredis": "^5.11.1",
