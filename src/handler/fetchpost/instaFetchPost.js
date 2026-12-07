@@ -1,3 +1,4 @@
+import { isWithinServiceUnitPeriod, serviceUnitConflictAllowed } from '../../utils/serviceUnitScope.js';
 // src/handler/fetchpost/instaFetchPost.js
 
 import pLimit from "p-limit";
@@ -384,7 +385,7 @@ async function filterOfficialInstagramShortcodes(shortcodes = [], clientId = nul
 
 async function getEligibleClients() {
   const res = await query(
-    `SELECT client_id as id, client_insta FROM clients
+    `SELECT client_id as id, client_insta, (SELECT su.starts_at FROM client_service_units su WHERE su.client_id = clients.client_id) AS service_starts_at FROM clients
       WHERE client_status=true
         AND (client_insta_status=true OR client_amplify_status=true)
         AND client_insta IS NOT NULL`
@@ -519,8 +520,16 @@ export async function fetchAndStoreInstaContent(
     });
 
     // ==== FILTER HANYA KONTEN YANG DI-POST HARI INI ====
+    // Persisted operator exclusions must be applied before upserts and task links.
+    // Fail closed on database errors instead of reintroducing removed tasks.
+    const excludedRows = await query(
+      `SELECT content_id FROM task_post_exclusions
+       WHERE LOWER(TRIM(client_id)) = LOWER(TRIM($1)) AND platform = 'instagram'`,
+      [client.id]
+    );
+    const excludedShortcodes = new Set(excludedRows.rows.map((row) => row.content_id));
     const items = Array.isArray(postsRes)
-      ? postsRes.filter((post) => isTodayJakarta(post.taken_at))
+      ? postsRes.filter((post) => isTodayJakarta(post.taken_at) && isWithinServiceUnitPeriod(post.taken_at, client.service_starts_at) && !excludedShortcodes.has(post.code))
       : [];
     sendDebug({
       tag: "IG FETCH",
@@ -591,7 +600,8 @@ export async function fetchAndStoreInstaContent(
                 ELSE EXCLUDED.source_type
               END,
               created_at = EXCLUDED.created_at,
-              original_created_at = EXCLUDED.original_created_at`,
+              original_created_at = EXCLUDED.original_created_at
+         WHERE ${serviceUnitConflictAllowed('insta_post')}`,
         [
           toSave.client_id,
           toSave.shortcode,

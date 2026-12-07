@@ -1,4 +1,5 @@
 // src/model/tiktokPostModel.js
+import { serviceUnitContentEligible, serviceUnitConflictAllowed } from '../utils/serviceUnitScope.js';
 import { query } from '../repository/db.js';
 
 function normalizeClientId(id) {
@@ -74,7 +75,8 @@ export async function upsertTiktokPosts(client_id, posts) {
   for (const post of posts) {
     await query(
       `INSERT INTO tiktok_post (client_id, video_id, caption, like_count, comment_count, created_at, original_created_at, source_type)
-       VALUES ($1, $2, $3, $4, $5, COALESCE($6::timestamptz, NOW()), $7::timestamptz, $8)
+       SELECT $1::varchar, $2, $3, $4, $5, COALESCE($6::timestamptz, NOW()), $7::timestamptz, $8
+       WHERE ${serviceUnitContentEligible('$1', 'COALESCE($7::timestamptz, $6::timestamptz)')}
        ON CONFLICT (video_id) DO UPDATE
          SET client_id = EXCLUDED.client_id,
              caption = EXCLUDED.caption,
@@ -91,7 +93,8 @@ export async function upsertTiktokPosts(client_id, posts) {
              source_type = CASE
                WHEN tiktok_post.source_type = 'manual_input' THEN tiktok_post.source_type
                ELSE EXCLUDED.source_type
-             END`,
+             END
+       WHERE ${serviceUnitConflictAllowed('tiktok_post')}`,
       [
         client_id,
         post.video_id || post.id,
@@ -138,7 +141,8 @@ export async function upsertTiktokPostWithStatus({
 
   const res = await query(
     `INSERT INTO tiktok_post (client_id, video_id, caption, like_count, comment_count, created_at, original_created_at, source_type)
-     VALUES ($1, $2, $3, $4, $5, COALESCE($6::timestamptz, NOW()), $7::timestamptz, $8)
+     SELECT $1::varchar, $2, $3, $4, $5, COALESCE($6::timestamptz, NOW()), $7::timestamptz, $8
+       WHERE ${serviceUnitContentEligible('$1', 'COALESCE($7::timestamptz, $6::timestamptz)')}
      ON CONFLICT (video_id) DO UPDATE
        SET client_id = EXCLUDED.client_id,
            caption = EXCLUDED.caption,
@@ -156,6 +160,7 @@ export async function upsertTiktokPostWithStatus({
              WHEN tiktok_post.source_type = 'manual_input' THEN tiktok_post.source_type
              ELSE EXCLUDED.source_type
            END
+     WHERE ${serviceUnitConflictAllowed('tiktok_post')}
      RETURNING xmax = '0'::xid AS inserted`,
     [
       client_id,
@@ -170,7 +175,7 @@ export async function upsertTiktokPostWithStatus({
   );
 
   const inserted = Boolean(res.rows?.[0]?.inserted);
-  return { inserted, updated: !inserted };
+  return { inserted, updated: Boolean(res.rows?.length) && !inserted };
 }
 
 /**

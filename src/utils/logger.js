@@ -1,3 +1,6 @@
+import { installSensitiveLogRedaction } from './sensitiveLogRedaction.js';
+installSensitiveLogRedaction();
+
 import { formatJakartaIsoTimestamp } from './jakartaDateTime.js';
 const originalLog = console.log.bind(console);
 const originalInfo = console.info.bind(console);

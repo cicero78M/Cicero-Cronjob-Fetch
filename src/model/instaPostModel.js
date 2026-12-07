@@ -1,4 +1,5 @@
 // src/model/instaPostModel.js
+import { serviceUnitContentEligible, serviceUnitConflictAllowed } from '../utils/serviceUnitScope.js';
 import { query } from '../repository/db.js';
 
 export async function upsertInstaPost(data) {
@@ -21,7 +22,8 @@ export async function upsertInstaPost(data) {
   // created_at bisa dihandle via taken_at di service (lihat service)
   await query(
     `INSERT INTO insta_post (client_id, shortcode, caption, comment_count, thumbnail_url, is_video, video_url, image_url, images_url, is_carousel, source_type, created_at, original_created_at)
-     VALUES ($1,$2,$3,$4,$5,$6,$7,$8,$9,$10,$11,COALESCE($12, NOW()),$13)
+     SELECT $1::varchar,$2,$3,$4,$5,$6,$7,$8,$9,$10,$11,COALESCE($12::timestamptz, NOW()),$13::timestamptz
+     WHERE ${serviceUnitContentEligible('$1', 'COALESCE($13::timestamptz, $12::timestamptz)')}
      ON CONFLICT (shortcode) DO UPDATE
       SET client_id = EXCLUDED.client_id,
           caption = EXCLUDED.caption,
@@ -34,7 +36,8 @@ export async function upsertInstaPost(data) {
           is_carousel = EXCLUDED.is_carousel,
           source_type = EXCLUDED.source_type,
           created_at = EXCLUDED.created_at,
-          original_created_at = EXCLUDED.original_created_at`,
+          original_created_at = EXCLUDED.original_created_at
+      WHERE ${serviceUnitConflictAllowed('insta_post')}`,
     [client_id, shortcode, caption, comment_count, thumbnail_url, is_video, video_url, image_url, JSON.stringify(images_url), is_carousel, source_type, data.created_at || null, original_created_at]
   );
 }

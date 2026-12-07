@@ -58,7 +58,15 @@ console.log(`[WA] Initializing Gateway client: ${normalizedGatewayClientId}`);
 // Note: Using top-level await here is intentional and supported in ES modules (Node.js 14+)
 // This ensures the client is initialized before any code imports this module
 // The module loading is blocked until initialization completes
-export let waGatewayClient = await createBaileysClient(normalizedGatewayClientId);
+// This worker has no inbound command consumers. Restrict expensive decryption
+// to registered task groups; other bots retain their unrestricted adapters.
+const { query: queryGatewayGroups } = await import('../repository/db.js');
+const { rows: taskGroupRows } = await queryGatewayGroups(
+  "SELECT client_group FROM clients WHERE client_group IS NOT NULL"
+);
+export let waGatewayClient = await createBaileysClient(normalizedGatewayClientId, {
+  taskGroupIds: taskGroupRows.map((row) => row.client_group),
+});
 
 // Setup readiness flag
 let isGatewayReady = false;

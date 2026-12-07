@@ -1,4 +1,4 @@
-import { jest } from '@jest/globals';
+import { jest, beforeEach } from '@jest/globals';
 
 process.env.TZ = 'Asia/Jakarta';
 process.env.IG_SAFE_DELETE_THRESHOLD_PERCENT = '100';
@@ -286,7 +286,7 @@ test('delete error non-replica identity tetap fail-fast', async () => {
     },
   ]);
 
-  mockQuery.mockImplementation(async (sql, params = []) => {
+  mockQuery.mockImplementation(async (sql) => {
     if (sql.includes('FROM clients') && sql.includes('client_status=true')) {
       return { rows: [{ id: 'clientA', client_insta: 'officialA' }] };
     }
@@ -330,4 +330,22 @@ test('delete error non-replica identity tetap fail-fast', async () => {
       fail_safe: false,
     }),
   );
+});
+
+
+test('persisted client exclusions skip upsert and task association on refetch', async () => {
+  const baseQuery = mockQuery.getMockImplementation();
+  mockQuery.mockImplementation((sql, params) => {
+    if (sql.includes('FROM task_post_exclusions')) {
+      expect(params).toEqual(['clientA']);
+      return Promise.resolve({ rows: [{ content_id: 'Df83ha6hP5f' }] });
+    }
+    return baseQuery(sql, params);
+  });
+  mockFetchInstagramPosts.mockResolvedValue([
+    { code: 'Df83ha6hP5f', taken_at: Math.floor(Date.now() / 1000) },
+  ]);
+  await fetchAndStoreInstaContent();
+  expect(mockAddClientToPost).not.toHaveBeenCalled();
+  expect(mockQuery.mock.calls.some(([sql]) => sql.includes('INSERT INTO insta_post ('))).toBe(false);
 });

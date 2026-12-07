@@ -7,10 +7,12 @@ import makeWASocket, {
   DisconnectReason,
   useMultiFileAuthState,
   fetchLatestBaileysVersion,
+  fetchLatestWaWebVersion,
   makeCacheableSignalKeyStore,
   Browsers,
 } from '@whiskeysockets/baileys';
 import P from 'pino';
+import { createTaskGatewayInboundPolicy } from '../utils/taskGatewayInboundPolicy.js';
 
 // Enable debug logging only when WA_DEBUG_LOGGING is set to "true"
 const debugLoggingEnabled = process.env.WA_DEBUG_LOGGING === 'true';
@@ -143,7 +145,10 @@ function emitSessionLockFatalLog({ clientId, sessionPath, lockPath, lockMetadata
  * @param {string} clientId - Unique identifier for the client
  * @returns {Promise<EventEmitter>} EventEmitter with WhatsApp client methods
  */
-export async function createBaileysClient(clientId = 'wa-admin') {
+export async function createBaileysClient(clientId = 'wa-admin', options = {}) {
+  const inboundPolicy = Array.isArray(options.taskGroupIds)
+    ? createTaskGatewayInboundPolicy(options.taskGroupIds)
+    : null;
   const emitter = new EventEmitter();
   emitter.setMaxListeners(50);
 
@@ -930,21 +935,39 @@ export async function createBaileysClient(clientId = 'wa-admin') {
         );
         console.log(`[BAILEYS] Auth state loaded successfully`);
         
-        // Fetch latest Baileys version
+        // The repository metadata can lag WhatsApp Web and cause repeated 405
+        // handshakes. Prefer the maintained Baileys Web-version lookup, retaining
+        // repository/bundled fallback when the live lookup is unavailable.
         let versionConfig = {};
         try {
           const { version, isLatest } = await withOperationTimeout(
+            fetchLatestWaWebVersion({ timeout: Math.min(connectTimeoutMs, 10000) }),
+            connectTimeoutMs,
+            'live WA Web version lookup'
+          );
+          if (!isLatest || !Array.isArray(version) || version.length !== 3 ||
+              !version.every(value => Number.isSafeInteger(value) && value >= 0)) {
+            throw new Error('Live WA Web version unavailable or invalid');
+          }
+          versionConfig = { version };
+          console.log(`[BAILEYS] Using live WA Web version ${version.join('.')}`);
+        } catch (webVersionError) {
+          console.warn('[BAILEYS] Live WA Web version lookup failed; trying repository metadata:',
+            webVersionError?.message || webVersionError);
+          try {
+            const { version, isLatest } = await withOperationTimeout(
             fetchLatestBaileysVersion(),
             connectTimeoutMs,
             'WA version lookup'
-          );
-          versionConfig = { version };
-          console.log(`[BAILEYS] Using WA version ${version.join('.')}, isLatest: ${isLatest}`);
-        } catch (versionError) {
-          console.warn(
-            '[BAILEYS] Failed to fetch latest WA version; using Baileys bundled default:',
-            versionError?.message || versionError
-          );
+            );
+            versionConfig = { version };
+            console.log(`[BAILEYS] Using WA version ${version.join('.')}, isLatest: ${isLatest}`);
+          } catch (versionError) {
+            console.warn(
+              '[BAILEYS] Failed to fetch latest WA version; using Baileys bundled default:',
+              versionError?.message || versionError
+            );
+          }
         }
 
         // Create socket
@@ -966,6 +989,7 @@ export async function createBaileysClient(clientId = 'wa-admin') {
           keepAliveIntervalMs,
           markOnlineOnConnect: false,
           syncFullHistory: false,
+          ...(inboundPolicy ? { shouldIgnoreJid: inboundPolicy.shouldIgnoreJid } : {}),
         });
         sock = currentSocket;
 
@@ -1453,6 +1477,8 @@ export async function createBaileysClient(clientId = 'wa-admin') {
       throw error;
     }
 
+    // Newly configured outbound groups must accept receipts/retries immediately.
+    inboundPolicy?.allowGroup(jid);
     const safeOptions = options && typeof options === 'object' ? options : {};
 
     try {

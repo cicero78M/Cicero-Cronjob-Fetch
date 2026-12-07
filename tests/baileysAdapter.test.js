@@ -36,6 +36,10 @@ const mockFetchLatestBaileysVersion = jest.fn().mockResolvedValue({
   version: [2, 2412, 54],
   isLatest: true,
 });
+const mockFetchLatestWaWebVersion = jest.fn().mockResolvedValue({
+  version: [2, 3000, 1056633114],
+  isLatest: true,
+});
 
 jest.unstable_mockModule('@whiskeysockets/baileys', () => ({
   default: mockMakeWASocket,
@@ -50,6 +54,7 @@ jest.unstable_mockModule('@whiskeysockets/baileys', () => ({
   },
   useMultiFileAuthState: mockUseMultiFileAuthState,
   fetchLatestBaileysVersion: mockFetchLatestBaileysVersion,
+  fetchLatestWaWebVersion: mockFetchLatestWaWebVersion,
   makeCacheableSignalKeyStore: jest.fn((store) => store),
   Browsers: {
     ubuntu: jest.fn(() => ['Ubuntu', 'Chrome', '20.0.04']),
@@ -80,6 +85,10 @@ beforeEach(() => {
   mockSocket.user = undefined;
   mockFetchLatestBaileysVersion.mockResolvedValue({
     version: [2, 2412, 54],
+    isLatest: true,
+  });
+  mockFetchLatestWaWebVersion.mockReset().mockResolvedValue({
+    version: [2, 3000, 1056633114],
     isLatest: true,
   });
   mockPinoConfig = undefined;
@@ -147,6 +156,7 @@ test('baileys adapter applies bounded connection settings', async () => {
 });
 
 test('baileys adapter falls back to bundled version when version lookup fails', async () => {
+  mockFetchLatestWaWebVersion.mockRejectedValueOnce(new Error('live lookup failed'));
   mockFetchLatestBaileysVersion.mockRejectedValueOnce(new Error('version lookup timeout'));
   const client = await createBaileysClient('test-client');
   activeClients.push(client);
@@ -156,6 +166,29 @@ test('baileys adapter falls back to bundled version when version lookup fails', 
   expect(mockMakeWASocket).toHaveBeenCalledWith(
     expect.not.objectContaining({ version: expect.anything() })
   );
+});
+
+test('baileys adapter prefers live Web revision over stale repository metadata', async () => {
+  const client = await createBaileysClient('test-client');
+  activeClients.push(client);
+  await client.connect();
+  expect(mockMakeWASocket).toHaveBeenCalledWith(expect.objectContaining({
+    version: [2, 3000, 1056633114],
+  }));
+  expect(mockFetchLatestBaileysVersion).not.toHaveBeenCalled();
+});
+
+test.each([
+  { version: [2, 3000, 1], isLatest: false },
+  { version: [2, 3000, 'invalid'], isLatest: true },
+])('baileys adapter rejects an unavailable or invalid live revision and uses repository fallback', async result => {
+  mockFetchLatestWaWebVersion.mockResolvedValueOnce(result);
+  const client = await createBaileysClient('test-client');
+  activeClients.push(client);
+  await client.connect();
+  expect(mockMakeWASocket).toHaveBeenCalledWith(expect.objectContaining({
+    version: [2, 2412, 54],
+  }));
 });
 
 test('baileys adapter relays messages', async () => {
@@ -867,4 +900,16 @@ test('baileys adapter blocks connect when session lock belongs to another active
   await client.disconnect();
   fs.rmSync(tempAuthPath, { recursive: true, force: true });
   processKillSpy.mockRestore();
+});
+
+ test('task gateway filters unrelated chats and registers new outbound groups', async () => {
+  const client = await createBaileysClient('test-client', { taskGroupIds: ['123@g.us'] });
+  activeClients.push(client);
+  await client.connect();
+  const options = mockMakeWASocket.mock.calls.at(-1)[0];
+  expect(options.shouldIgnoreJid('123@g.us')).toBe(false);
+  expect(options.shouldIgnoreJid('456@lid')).toBe(true);
+  for (const handler of mockSocketEvents['connection.update']) await handler({connection:'open'});
+  await client.sendMessage('999@g.us','test');
+  expect(options.shouldIgnoreJid('999@g.us')).toBe(false);
 });

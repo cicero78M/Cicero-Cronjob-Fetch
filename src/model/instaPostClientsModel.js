@@ -1,4 +1,5 @@
 // src/model/instaPostClientsModel.js
+import { serviceUnitContentEligible } from '../utils/serviceUnitScope.js';
 import { query } from '../repository/db.js';
 
 /**
@@ -9,7 +10,9 @@ import { query } from '../repository/db.js';
 export async function addClientToPost(shortcode, clientId) {
   await query(
     `INSERT INTO insta_post_clients (shortcode, client_id, created_at)
-     VALUES ($1, $2, NOW())
+     SELECT $1::varchar, $2::varchar, NOW()
+     WHERE EXISTS (SELECT 1 FROM insta_post p WHERE p.shortcode = $1
+       AND ${serviceUnitContentEligible('$2', 'COALESCE(p.original_created_at, p.created_at)')})
      ON CONFLICT (shortcode, client_id) DO NOTHING`,
     [shortcode, clientId]
   );
