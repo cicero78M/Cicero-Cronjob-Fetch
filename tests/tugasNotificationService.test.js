@@ -341,6 +341,23 @@ describe('tugasNotificationService', () => {
       expect(safeSendMessage).not.toHaveBeenCalled();
     });
 
+    it('does not send link-change reports to the client group', async () => {
+      const result = await sendTugasNotification(mockWaClient, 'TEST_CLIENT', {
+        igAdded: [],
+        tiktokAdded: [],
+        igDeleted: 0,
+        tiktokDeleted: 0,
+        linkChanges: [{
+          shortcode: 'abc123',
+          user_name: 'Operator',
+          instagram_link: 'https://instagram.example/abc123',
+        }],
+      });
+
+      expect(result).toBe(false);
+      expect(safeSendMessage).not.toHaveBeenCalled();
+    });
+
     it('should keep scheduled message totals based on fetched posts without count options', async () => {
       getTaskListPostsByClientInsta.mockResolvedValue([
         { shortcode: 'post1', caption: 'Post 1' },

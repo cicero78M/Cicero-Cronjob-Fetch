@@ -136,16 +136,29 @@ async function buildClientFilter(
   clientTypeParam = null
 ) {
   let clientType = clientTypeParam;
+  let isServiceUnit = false;
   if (!clientType) {
     const { rows } = await query(
-      'SELECT client_type FROM clients WHERE client_id = $1',
+      `SELECT client_type, EXISTS (SELECT 1 FROM client_service_units su WHERE su.client_id = clients.client_id) AS is_service_unit FROM clients WHERE client_id = $1`,
       [clientId]
     );
     clientType = rows[0]?.client_type?.toLowerCase();
+    isServiceUnit = rows[0]?.is_service_unit === true;
   }
 
   let clause;
   const params = [];
+
+  if (isServiceUnit) {
+    return { clause: `${alias}.status = true AND EXISTS (
+      SELECT 1 FROM client_service_memberships sm
+      JOIN client_service_units su ON su.client_id = sm.service_client_id
+      WHERE sm.service_client_id = $${index} AND sm.user_id = ${alias}.user_id
+        AND ${alias}.client_id = su.parent_client_id
+        AND su.starts_at <= NOW() AND sm.valid_from <= NOW()
+        AND (sm.valid_until IS NULL OR sm.valid_until > NOW())
+    )`, params: [clientId] };
+  }
 
   if (clientType === 'direktorat') {
     const roleName = roleFilter || clientId;
@@ -244,14 +257,21 @@ export async function getUsersByClientAndRole(client_id, roleFilter = null) {
             u.whatsapp, u.email, u.client_id, c.nama AS client_name, c.regional_id AS regional_id
      FROM "user" u
      LEFT JOIN clients c ON LOWER(c.client_id) = LOWER(u.client_id)
-     WHERE LOWER(u.client_id) = LOWER($1)`;
+     WHERE ((NOT EXISTS (SELECT 1 FROM client_service_units su WHERE su.client_id = $1)
+       AND LOWER(u.client_id) = LOWER($1)) OR EXISTS (
+       SELECT 1 FROM client_service_memberships sm
+       JOIN client_service_units su ON su.client_id = sm.service_client_id
+       WHERE sm.service_client_id = $1 AND sm.user_id = u.user_id
+         AND u.client_id = su.parent_client_id
+         AND su.starts_at <= NOW() AND sm.valid_from <= NOW()
+         AND (sm.valid_until IS NULL OR sm.valid_until > NOW())))`;
 
   if (roleFilter) {
-    sql += ` AND EXISTS (
+    sql += ` AND (EXISTS (SELECT 1 FROM client_service_units su WHERE su.client_id = $1) OR EXISTS (
         SELECT 1 FROM user_roles ur
         JOIN roles r ON ur.role_id = r.role_id
         WHERE ur.user_id = u.user_id AND LOWER(r.role_name) = LOWER($2)
-      )`;
+      ))`;
     params.push(roleFilter);
   }
 
@@ -264,11 +284,13 @@ export async function getUsersByClientAndRole(client_id, roleFilter = null) {
 export async function getOperatorsByClient(client_id) {
   const { clause, params } = await buildClientFilter(client_id, 'u', 1);
   const res = await query(
-    `SELECT u.user_id, u.nama, u.tiktok, u.insta, u.divisi, u.title, u.status, u.exception, u.exception_tiktok, u.whatsapp
+    `SELECT DISTINCT u.user_id, u.nama, u.tiktok, u.insta, u.divisi, u.title, u.status, u.exception, u.exception_tiktok, u.whatsapp
      FROM "user" u
-     JOIN user_roles ur_opr ON ur_opr.user_id = u.user_id
-     JOIN roles r_opr ON ur_opr.role_id = r_opr.role_id
-     WHERE ${clause} AND u.status = true AND LOWER(r_opr.role_name) = 'operator'`,
+     LEFT JOIN user_roles ur_opr ON ur_opr.user_id = u.user_id
+     LEFT JOIN roles r_opr ON ur_opr.role_id = r_opr.role_id
+     WHERE ${clause} AND u.status = true AND (
+       EXISTS (SELECT 1 FROM client_service_units su WHERE su.client_id = $1)
+       OR LOWER(r_opr.role_name) = 'operator')`,
     params
   );
   return res.rows;

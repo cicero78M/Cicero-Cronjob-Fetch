@@ -225,48 +225,6 @@ function formatPostDeletions(changes, clientName) {
 }
 
 /**
- * Format message for link changes
- * @param {Array} linkChanges - Array of link report changes
- * @param {string} clientName - Name of the client
- * @returns {string} Formatted message
- */
-function formatLinkChanges(linkChanges, clientName) {
-  if (!linkChanges || linkChanges.length === 0) return '';
-  
-  const lines = [
-    `🔗 *Perubahan Link Tugas - ${clientName}*`,
-    '',
-    `Terdapat *${linkChanges.length}* perubahan link amplifikasi:`,
-    ''
-  ];
-
-  linkChanges.forEach((change, index) => {
-    const shortcode = change.shortcode || '';
-    const userName = change.user_name || 'User';
-    
-    lines.push(`${index + 1}. *${userName}*`);
-    lines.push(`   Post: ${shortcode}`);
-    
-    const links = [];
-    if (change.instagram_link) links.push(`IG: ${change.instagram_link}`);
-    if (change.facebook_link) links.push(`FB: ${change.facebook_link}`);
-    if (change.twitter_link) links.push(`X: ${change.twitter_link}`);
-    if (change.tiktok_link) links.push(`TT: ${change.tiktok_link}`);
-    if (change.youtube_link) links.push(`YT: ${change.youtube_link}`);
-    
-    if (links.length > 0) {
-      lines.push(`   Link: ${links.join(', ')}`);
-    }
-    
-    lines.push('');
-  });
-
-  lines.push('_Link amplifikasi telah diperbarui._');
-  
-  return lines.join('\n');
-}
-
-/**
  * Normalize WhatsApp group ID to Baileys format
  * Handles various formats: 
  * - 120363XXXXXXXXX@g.us (already correct)
@@ -453,10 +411,6 @@ async function formatScheduledTaskList(clientName, changes = null, clientId = nu
       lines.push(`❌ tiktok_deleted=${changes.tiktokDeleted} (source=${changes.tiktokDeletedSource || 'unknown'})`);
     }
     
-    if (changes.linkChanges && changes.linkChanges.length > 0) {
-      lines.push(`🔗 ~${changes.linkChanges.length} perubahan link amplifikasi`);
-    }
-    
     lines.push('');
   }
 
@@ -494,8 +448,7 @@ function hasChanges(changes) {
     (changes.igAdded && changes.igAdded.length > 0) ||
     (changes.tiktokAdded && changes.tiktokAdded.length > 0) ||
     changes.igDeleted > 0 ||
-    changes.tiktokDeleted > 0 ||
-    (changes.linkChanges && changes.linkChanges.length > 0)
+    changes.tiktokDeleted > 0
   );
 }
 
@@ -576,10 +529,6 @@ export async function sendTugasNotification(waClient, clientId, changes, options
         if (msg) messages.push(msg);
       }
 
-      if (changes.linkChanges && changes.linkChanges.length > 0) {
-        const msg = formatLinkChanges(changes.linkChanges, clientName);
-        if (msg) messages.push(msg);
-      }
     }
 
     // If no messages to send, return early
@@ -690,10 +639,6 @@ export async function buildTugasNotificationPayload(clientId, changes, options =
       if (latestTaskList) messages.push(latestTaskList);
     }
 
-    if (changes.linkChanges && changes.linkChanges.length > 0) {
-      const msg = formatLinkChanges(changes.linkChanges, clientName);
-      if (msg) messages.push(msg);
-    }
   }
 
   if (messages.length === 0) {
@@ -750,26 +695,20 @@ export function buildChangeSummary(changes) {
   const parts = [];
 
   if (changes.igAdded && changes.igAdded.length > 0) {
-    parts.push(`ig_added=${changes.igAdded.length}`);
+    parts.push(`+${changes.igAdded.length} IG posts`);
   }
 
   if (changes.tiktokAdded && changes.tiktokAdded.length > 0) {
-    parts.push(`tiktok_added=${changes.tiktokAdded.length}`);
+    parts.push(`+${changes.tiktokAdded.length} TikTok posts`);
   }
 
   if (changes.igDeleted > 0) {
-    const shortlist = (changes.igMissingShortcodes || []).slice(0, 3).join('|') || '-';
-    parts.push(`ig_deleted=${changes.igDeleted}(source=${changes.igDeletedSource || 'unknown'},shortlist=${shortlist})`);
+    parts.push(`-${changes.igDeleted} IG posts`);
   }
 
   if (changes.tiktokDeleted > 0) {
-    const shortlist = (changes.tiktokMissingIds || []).slice(0, 3).join('|') || '-';
-    parts.push(`tiktok_deleted=${changes.tiktokDeleted}(source=${changes.tiktokDeletedSource || 'unknown'},shortlist=${shortlist})`);
+    parts.push(`-${changes.tiktokDeleted} TikTok posts`);
   }
 
-  if (changes.linkChanges && changes.linkChanges.length > 0) {
-    parts.push(`link_changes=${changes.linkChanges.length}`);
-  }
-
-  return parts.length > 0 ? parts.join('; ') : 'no_changes';
+  return parts.length > 0 ? parts.join(', ') : 'no changes';
 }

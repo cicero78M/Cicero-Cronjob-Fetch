@@ -1,3 +1,4 @@
+import { isWithinServiceUnitPeriod } from '../../utils/serviceUnitScope.js';
 // src/handler/fetchpost/tiktokFetchPost.js
 
 import { query } from "../../db/index.js";
@@ -297,7 +298,7 @@ async function tableExists(tableName) {
  */
 async function getEligibleTiktokClients() {
   const res = await query(
-    `SELECT client_id as id, client_tiktok, tiktok_secuid FROM clients WHERE client_status = true AND client_tiktok IS NOT NULL`
+    `SELECT client_id as id, client_tiktok, tiktok_secuid, (SELECT su.starts_at FROM client_service_units su WHERE su.client_id = clients.client_id) AS service_starts_at FROM clients WHERE client_status = true AND client_tiktok IS NOT NULL`
   );
   return res.rows;
 }
@@ -465,7 +466,7 @@ export async function fetchAndStoreTiktokContent(
     const filterItemsForToday = () =>
       (itemList || []).filter((post) => {
         const ts = post.createTime || post.create_time || post.timestamp;
-        return isTodayJakarta(ts);
+        return isTodayJakarta(ts) && isWithinServiceUnitPeriod(ts, client.service_starts_at);
       });
 
     // ==== FILTER HANYA KONTEN YANG DI-POST HARI INI (Asia/Jakarta) ====

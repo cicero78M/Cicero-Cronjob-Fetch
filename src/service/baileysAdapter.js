@@ -7,6 +7,7 @@ import makeWASocket, {
   DisconnectReason,
   useMultiFileAuthState,
   fetchLatestBaileysVersion,
+  fetchLatestWaWebVersion,
   makeCacheableSignalKeyStore,
   Browsers,
 } from '@whiskeysockets/baileys';
@@ -930,21 +931,39 @@ export async function createBaileysClient(clientId = 'wa-admin') {
         );
         console.log(`[BAILEYS] Auth state loaded successfully`);
         
-        // Fetch latest Baileys version
+        // The repository metadata can lag WhatsApp Web and cause repeated 405
+        // handshakes. Prefer the maintained Baileys Web-version lookup, retaining
+        // repository/bundled fallback when the live lookup is unavailable.
         let versionConfig = {};
         try {
           const { version, isLatest } = await withOperationTimeout(
+            fetchLatestWaWebVersion({ timeout: Math.min(connectTimeoutMs, 10000) }),
+            connectTimeoutMs,
+            'live WA Web version lookup'
+          );
+          if (!isLatest || !Array.isArray(version) || version.length !== 3 ||
+              !version.every(value => Number.isSafeInteger(value) && value >= 0)) {
+            throw new Error('Live WA Web version unavailable or invalid');
+          }
+          versionConfig = { version };
+          console.log(`[BAILEYS] Using live WA Web version ${version.join('.')}`);
+        } catch (webVersionError) {
+          console.warn('[BAILEYS] Live WA Web version lookup failed; trying repository metadata:',
+            webVersionError?.message || webVersionError);
+          try {
+            const { version, isLatest } = await withOperationTimeout(
             fetchLatestBaileysVersion(),
             connectTimeoutMs,
             'WA version lookup'
-          );
-          versionConfig = { version };
-          console.log(`[BAILEYS] Using WA version ${version.join('.')}, isLatest: ${isLatest}`);
-        } catch (versionError) {
-          console.warn(
-            '[BAILEYS] Failed to fetch latest WA version; using Baileys bundled default:',
-            versionError?.message || versionError
-          );
+            );
+            versionConfig = { version };
+            console.log(`[BAILEYS] Using WA version ${version.join('.')}, isLatest: ${isLatest}`);
+          } catch (versionError) {
+            console.warn(
+              '[BAILEYS] Failed to fetch latest WA version; using Baileys bundled default:',
+              versionError?.message || versionError
+            );
+          }
         }
 
         // Create socket
