@@ -21,17 +21,26 @@ const mockSocket = {
   readMessages: jest.fn().mockResolvedValue(),
   end: jest.fn(),
 };
+const mockMakeWASocket = jest.fn(() => mockSocket);
+const mockAuthKeys = {
+  get: jest.fn().mockResolvedValue({}),
+  set: jest.fn().mockResolvedValue(),
+};
 
 // Mock Baileys
 const mockUseMultiFileAuthState = jest.fn().mockResolvedValue({
-  state: { creds: {}, keys: {} },
+  state: { creds: {}, keys: mockAuthKeys },
   saveCreds: jest.fn(),
+});
+const mockFetchLatestBaileysVersion = jest.fn().mockResolvedValue({
+  version: [2, 2412, 54],
+  isLatest: true,
 });
 
 jest.unstable_mockModule('@whiskeysockets/baileys', () => ({
-  default: jest.fn(() => mockSocket),
+  default: mockMakeWASocket,
   DisconnectReason: {
-    badSession: 401,
+    badSession: 500,
     connectionClosed: 428,
     connectionLost: 408,
     connectionReplaced: 440,
@@ -40,11 +49,8 @@ jest.unstable_mockModule('@whiskeysockets/baileys', () => ({
     timedOut: 408,
   },
   useMultiFileAuthState: mockUseMultiFileAuthState,
-  fetchLatestBaileysVersion: jest.fn().mockResolvedValue({
-    version: [2, 2412, 54],
-    isLatest: true,
-  }),
-  makeCacheableSignalKeyStore: jest.fn().mockReturnValue({}),
+  fetchLatestBaileysVersion: mockFetchLatestBaileysVersion,
+  makeCacheableSignalKeyStore: jest.fn((store) => store),
   Browsers: {
     ubuntu: jest.fn(() => ['Ubuntu', 'Chrome', '20.0.04']),
   },
@@ -64,15 +70,23 @@ jest.unstable_mockModule('pino', () => ({
   }),
 }));
 
-const { createBaileysClient } = await import('../src/service/baileysAdapter.js');
+const { createBaileysClient, extractSignalSessionIds } = await import(
+  '../src/service/baileysAdapter.js'
+);
 
 beforeEach(() => {
   jest.clearAllMocks();
   Object.keys(mockSocketEvents).forEach(key => delete mockSocketEvents[key]);
   mockSocket.user = undefined;
+  mockFetchLatestBaileysVersion.mockResolvedValue({
+    version: [2, 2412, 54],
+    isLatest: true,
+  });
   mockPinoConfig = undefined;
   delete process.env.WA_DEBUG_LOGGING;
   delete process.env.WA_AUTH_DATA_PATH;
+  delete process.env.WA_BAILEYS_AUTO_RECOVER_DECRYPT_ERRORS;
+  delete process.env.WA_BAILEYS_TARGETED_SESSION_REPAIR;
 });
 
 let activeClients = [];
@@ -83,6 +97,7 @@ afterEach(async () => {
     await client.disconnect();
   }
   activeClients = [];
+  jest.useRealTimers();
 });
 
 test('baileys adapter initializes and connects', async () => {
@@ -112,6 +127,35 @@ test('baileys adapter initializes and connects', async () => {
   }
   
   expect(readyHandler).toHaveBeenCalled();
+});
+
+test('baileys adapter applies bounded connection settings', async () => {
+  const client = await createBaileysClient('test-client');
+  activeClients.push(client);
+
+  await client.connect();
+
+  expect(mockMakeWASocket).toHaveBeenCalledWith(
+    expect.objectContaining({
+      connectTimeoutMs: 30000,
+      defaultQueryTimeoutMs: 60000,
+      keepAliveIntervalMs: 20000,
+      markOnlineOnConnect: false,
+      syncFullHistory: false,
+    })
+  );
+});
+
+test('baileys adapter falls back to bundled version when version lookup fails', async () => {
+  mockFetchLatestBaileysVersion.mockRejectedValueOnce(new Error('version lookup timeout'));
+  const client = await createBaileysClient('test-client');
+  activeClients.push(client);
+
+  await expect(client.connect()).resolves.toBeUndefined();
+
+  expect(mockMakeWASocket).toHaveBeenCalledWith(
+    expect.not.objectContaining({ version: expect.anything() })
+  );
 });
 
 test('baileys adapter relays messages', async () => {
@@ -249,6 +293,68 @@ test('baileys adapter handles disconnection', async () => {
   expect(disconnectHandler).toHaveBeenCalledWith('CONNECTION_CLOSED');
 });
 
+test('baileys adapter reconnects transient failures and ignores stale socket events', async () => {
+  jest.useFakeTimers();
+  const client = await createBaileysClient('test-client');
+  activeClients.push(client);
+  await client.connect();
+  const staleCloseHandler = mockSocketEvents['connection.update'][0];
+
+  await staleCloseHandler({
+    connection: 'close',
+    lastDisconnect: { error: { output: { statusCode: 428 } } },
+  });
+  await jest.advanceTimersByTimeAsync(3000);
+  await client.getConnectPromise();
+
+  expect(mockMakeWASocket).toHaveBeenCalledTimes(2);
+
+  await staleCloseHandler({
+    connection: 'close',
+    lastDisconnect: { error: { output: { statusCode: 428 } } },
+  });
+  await jest.advanceTimersByTimeAsync(60000);
+
+  expect(mockMakeWASocket).toHaveBeenCalledTimes(2);
+});
+
+test('baileys adapter does not reconnect after explicit disconnect', async () => {
+  jest.useFakeTimers();
+  const client = await createBaileysClient('test-client');
+  activeClients.push(client);
+  await client.connect();
+  const closeHandler = mockSocketEvents['connection.update'][0];
+
+  await client.disconnect();
+  await closeHandler({
+    connection: 'close',
+    lastDisconnect: { error: { output: { statusCode: 428 } } },
+  });
+  await jest.advanceTimersByTimeAsync(60000);
+
+  expect(mockMakeWASocket).toHaveBeenCalledTimes(1);
+  expect(await client.getState()).toBe('DISCONNECTED');
+});
+
+test('baileys adapter does not fight a replaced connection', async () => {
+  jest.useFakeTimers();
+  const client = await createBaileysClient('test-client');
+  activeClients.push(client);
+  const authFailureHandler = jest.fn();
+  client.on('auth_failure', authFailureHandler);
+  await client.connect();
+
+  await mockSocketEvents['connection.update'][0]({
+    connection: 'close',
+    lastDisconnect: { error: { output: { statusCode: 440 } } },
+  });
+  await jest.advanceTimersByTimeAsync(60000);
+
+  expect(authFailureHandler).toHaveBeenCalledWith('CONNECTION_REPLACED');
+  expect(mockMakeWASocket).toHaveBeenCalledTimes(1);
+  expect(await client.isReady()).toBe(false);
+});
+
 test('baileys adapter can be disconnected', async () => {
   const client = await createBaileysClient('test-client');
   activeClients.push(client);
@@ -290,7 +396,67 @@ test('baileys adapter gets client state', async () => {
   expect(state).toBe('CONNECTED');
 });
 
-test('baileys adapter handles Bad MAC errors', async () => {
+test('extracts unique Signal session ids from libsignal stacks', () => {
+  const stack = [
+    'at async 6281234567890.0 [as awaitable] (/app/session_cipher.js:171:28)',
+    'at async 6281234567890.0 [as awaitable] (/app/session_cipher.js:171:28)',
+    'at async 6281234567890.30 [as awaitable] (/app/session_cipher.js:171:28)',
+  ].join('\n');
+
+  expect(extractSignalSessionIds(stack)).toEqual([
+    '6281234567890.0',
+    '6281234567890.30',
+  ]);
+});
+
+test('quarantines only the corrupt peer Signal session key', async () => {
+  const authRoot = await fs.promises.mkdtemp(path.join(os.tmpdir(), 'baileys-repair-test-'));
+  process.env.WA_AUTH_DATA_PATH = authRoot;
+  const client = await createBaileysClient('test-client');
+  activeClients.push(client);
+  await client.connect();
+
+  const sessionPath = path.join(authRoot, 'test-client');
+  await fs.promises.writeFile(
+    path.join(sessionPath, 'session-6281234567890.0.json'),
+    '{"test":true}',
+    { mode: 0o600 }
+  );
+
+  const signalError = new Error('No matching sessions found for message');
+  signalError.stack =
+    'SessionError: No matching sessions found for message\n' +
+    '    at async 6281234567890.0 [as awaitable] (/app/session_cipher.js:171:28)';
+
+  mockPinoConfig.hooks.logMethod(
+    [
+      {
+        key: { remoteJid: '6281234567890@lid' },
+        err: signalError,
+      },
+      'failed to decrypt message',
+    ],
+    jest.fn(),
+    50
+  );
+
+  await new Promise((resolve) => setTimeout(resolve, 25));
+
+  expect(mockAuthKeys.set).toHaveBeenCalledWith({
+    session: { '6281234567890.0': null },
+  });
+  const quarantineFiles = await fs.promises.readdir(
+    path.join(sessionPath, '.session-quarantine')
+  );
+  expect(quarantineFiles.some((file) => file.endsWith('session-6281234567890.0.json'))).toBe(
+    true
+  );
+
+  await fs.promises.rm(authRoot, { recursive: true, force: true });
+});
+
+test('baileys adapter keeps the socket online for message decrypt errors by default', async () => {
+  jest.useFakeTimers();
   const client = await createBaileysClient('test-client');
   activeClients.push(client);
   await client.connect();
@@ -320,6 +486,8 @@ test('baileys adapter handles Bad MAC errors', async () => {
     expect.stringContaining('[BAILEYS] Bad MAC error detected in connection (1/2)'),
     expect.stringContaining('Bad MAC')
   );
+
+  await jest.advanceTimersByTimeAsync(1600);
   
   // Simulate second Bad MAC error
   if (mockSocketEvents['connection.update']) {
@@ -337,14 +505,17 @@ test('baileys adapter handles Bad MAC errors', async () => {
     );
   }
   
-  // Second MAC error should trigger recovery
+  // The second MAC error reaches the detection threshold, but message-level
+  // decrypt failures must use Baileys native retry instead of restarting a
+  // healthy authenticated socket.
   expect(consoleErrorSpy).toHaveBeenCalledWith(
     expect.stringContaining('[BAILEYS] Bad MAC error detected in connection (2/2)'),
     expect.stringContaining('Bad MAC')
   );
   expect(consoleWarnSpy).toHaveBeenCalledWith(
-    expect.stringContaining('[BAILEYS] Too many Bad MAC errors'),
+    expect.stringContaining('Baileys can request fresh peer keys through its native retry flow'),
   );
+  expect(mockMakeWASocket).toHaveBeenCalledTimes(1);
   
   // Cleanup
   consoleErrorSpy.mockRestore();
@@ -412,7 +583,7 @@ test('baileys adapter resets MAC error counter on successful connection', async 
   consoleErrorSpy.mockRestore();
 });
 
-test('baileys adapter reinitializes with cleared session on LOGGED_OUT', async () => {
+test('baileys adapter preserves auth and stops on LOGGED_OUT by default', async () => {
   const client = await createBaileysClient('test-client');
   activeClients.push(client);
   
@@ -421,8 +592,7 @@ test('baileys adapter reinitializes with cleared session on LOGGED_OUT', async (
   
   await client.connect();
   
-  const consoleLogSpy = jest.spyOn(console, 'log').mockImplementation();
-  const consoleWarnSpy = jest.spyOn(console, 'warn').mockImplementation();
+  const consoleErrorSpy = jest.spyOn(console, 'error').mockImplementation();
   
   // Simulate LOGGED_OUT disconnect (statusCode: 401)
   // We need to ensure the handlers are called and awaited properly
@@ -447,24 +617,35 @@ test('baileys adapter reinitializes with cleared session on LOGGED_OUT', async (
   // Wait for all async operations from handlers
   await Promise.all(handlerPromises);
   
-  // Should log that it's reinitializing after logout
-  expect(consoleLogSpy).toHaveBeenCalledWith(
-    expect.stringContaining('[BAILEYS] Logged out detected, reinitializing with cleared session...')
+  expect(consoleErrorSpy).toHaveBeenCalledWith(
+    expect.stringContaining('[BAILEYS][FATAL] AUTH_REPAIR_REQUIRED')
+  );
+  expect(consoleErrorSpy).toHaveBeenCalledWith(
+    expect.stringContaining('auth preserved and automatic re-pair disabled')
   );
   
-  // Should reinitialize with session clear
-  expect(consoleWarnSpy).toHaveBeenCalledWith(
-    expect.stringContaining('[BAILEYS] Reinitializing clientId=test-client after logged-out (User logged out) (clear session)')
-  );
-  
-  // Should clear the auth session (this appears in a different console.warn call with "at" appended)
-  const clearedSessionCall = consoleWarnSpy.mock.calls.find(
-    call => call[0] && call[0].includes('[BAILEYS] Cleared auth session for clientId=test-client')
-  );
-  expect(clearedSessionCall).toBeDefined();
-  
-  consoleLogSpy.mockRestore();
-  consoleWarnSpy.mockRestore();
+  consoleErrorSpy.mockRestore();
+});
+
+test('baileys adapter reinitializes in place on BAD_SESSION without clearing auth', async () => {
+  jest.useFakeTimers();
+  const client = await createBaileysClient('test-client');
+  activeClients.push(client);
+  await client.connect();
+
+  const closeHandler = mockSocketEvents['connection.update'][0];
+  const closePromise = closeHandler({
+    connection: 'close',
+    lastDisconnect: {
+      error: { output: { statusCode: 500 } },
+    },
+  });
+
+  await jest.advanceTimersByTimeAsync(2000);
+  await closePromise;
+
+  expect(mockMakeWASocket).toHaveBeenCalledTimes(2);
+  expect(mockUseMultiFileAuthState).toHaveBeenCalledTimes(2);
 });
 
 test('baileys logger handles bad mac pattern from second logger argument', async () => {
@@ -487,8 +668,8 @@ test('baileys logger handles bad mac pattern from second logger argument', async
 
   await new Promise((resolve) => setImmediate(resolve));
 
-  expect(consoleWarnSpy).toHaveBeenCalledWith(
-    expect.stringContaining('[BAILEYS-LOGGER] Matched pattern "failed to decrypt message with any known session"')
+  expect(consoleWarnSpy).not.toHaveBeenCalledWith(
+    expect.stringContaining('[BAILEYS-LOGGER] Matched pattern')
   );
   expect(consoleErrorSpy).toHaveBeenCalledWith(
     expect.stringContaining('[BAILEYS-LOGGER] Bad MAC error detected:'),

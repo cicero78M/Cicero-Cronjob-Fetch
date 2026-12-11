@@ -22,6 +22,40 @@ const SHUTDOWN_SIGNALS = ['SIGINT', 'SIGTERM'];
 // Delay to ensure async file system operations complete before verification
 const FILE_SYSTEM_OPERATION_DELAY = 100; // milliseconds
 
+function readBoundedPositiveInt(name, fallback, { min = 1000, max = 300000 } = {}) {
+  const parsed = Number.parseInt(String(process.env[name] || ''), 10);
+  if (!Number.isFinite(parsed)) return fallback;
+  return Math.min(max, Math.max(min, parsed));
+}
+
+function withOperationTimeout(promise, timeoutMs, operation) {
+  return new Promise((resolve, reject) => {
+    let settled = false;
+    const timer = setTimeout(() => {
+      if (settled) return;
+      settled = true;
+      const error = new Error(`[BAILEYS] ${operation} timed out after ${timeoutMs}ms`);
+      error.code = 'WA_BAILEYS_OPERATION_TIMEOUT';
+      reject(error);
+    }, timeoutMs);
+
+    Promise.resolve(promise).then(
+      (value) => {
+        if (settled) return;
+        settled = true;
+        clearTimeout(timer);
+        resolve(value);
+      },
+      (error) => {
+        if (settled) return;
+        settled = true;
+        clearTimeout(timer);
+        reject(error);
+      }
+    );
+  });
+}
+
 function resolveDefaultAuthDataPath() {
   const homeDir = os.homedir?.();
   const baseDir = homeDir || process.cwd();
@@ -44,6 +78,26 @@ function shouldClearAuthSession() {
 
 function shouldStrictSingleOwner() {
   return process.env.WA_BAILEYS_STRICT_SINGLE_OWNER === 'true';
+}
+
+function shouldAutoRecoverDecryptErrors() {
+  return process.env.WA_BAILEYS_AUTO_RECOVER_DECRYPT_ERRORS === 'true';
+}
+
+function shouldAutoClearAuthOnLogout() {
+  // Keep auth evidence intact unless an operator explicitly opts into a
+  // controlled re-pair window. Automatic clearing can create a re-pair loop
+  // when another linked device uses the same WhatsApp account.
+  return process.env.WA_BAILEYS_AUTO_CLEAR_AUTH_ON_LOGOUT === 'true';
+}
+
+function shouldRepairTargetedSignalSessions() {
+  return process.env.WA_BAILEYS_TARGETED_SESSION_REPAIR !== 'false';
+}
+
+export function extractSignalSessionIds(errorText) {
+  const matches = String(errorText || '').matchAll(/\b(\d+\.\d+)\s+\[as awaitable\]/gi);
+  return [...new Set(Array.from(matches, (match) => match[1]))];
 }
 
 function isProcessRunning(pid) {
@@ -98,6 +152,9 @@ export async function createBaileysClient(clientId = 'wa-admin') {
   const sessionLockPath = path.join(sessionPath, SESSION_LOCK_FILE_NAME);
   const clearAuthSession = shouldClearAuthSession();
   const strictSingleOwner = shouldStrictSingleOwner();
+  const autoRecoverDecryptErrors = shouldAutoRecoverDecryptErrors();
+  const autoClearAuthOnLogout = shouldAutoClearAuthOnLogout();
+  const targetedSignalSessionRepair = shouldRepairTargetedSignalSessions();
 
   // Create auth directory if it doesn't exist
   // Ensure the full path is created recursively and verify it's writable
@@ -124,6 +181,40 @@ export async function createBaileysClient(clientId = 'wa-admin') {
   let connectStartedAt = null;
   let reinitInProgress = false;
   let reconnectTimeout = null;
+  let reconnectAttempts = 0;
+  let badSessionRecoveryAttempts = 0;
+  let connectionState = 'DISCONNECTED';
+  let stopped = false;
+  let socketGeneration = 0;
+  let authKeyStore = null;
+  const connectTimeoutMs = readBoundedPositiveInt(
+    'WA_BAILEYS_CONNECT_TIMEOUT_MS',
+    30000
+  );
+  const queryTimeoutMs = readBoundedPositiveInt(
+    'WA_BAILEYS_QUERY_TIMEOUT_MS',
+    60000
+  );
+  const keepAliveIntervalMs = readBoundedPositiveInt(
+    'WA_BAILEYS_KEEPALIVE_INTERVAL_MS',
+    20000,
+    { min: 5000, max: 60000 }
+  );
+  const reconnectBaseDelayMs = readBoundedPositiveInt(
+    'WA_BAILEYS_RECONNECT_BASE_DELAY_MS',
+    3000,
+    { min: 500, max: 60000 }
+  );
+  const reconnectMaxDelayMs = readBoundedPositiveInt(
+    'WA_BAILEYS_RECONNECT_MAX_DELAY_MS',
+    60000,
+    { min: reconnectBaseDelayMs, max: 300000 }
+  );
+  const maxBadSessionRecoveryAttempts = readBoundedPositiveInt(
+    'WA_BAILEYS_MAX_BAD_SESSION_RECOVERY_ATTEMPTS',
+    2,
+    { min: 1, max: 10 }
+  );
   let consecutiveMacErrors = 0;
   const MAX_CONSECUTIVE_MAC_ERRORS = 2; // Reduced from 3 to 2 for faster recovery
   let lastMacErrorTime = 0;
@@ -137,15 +228,49 @@ export async function createBaileysClient(clientId = 'wa-admin') {
   const MAX_ERRORS_DURING_COOLDOWN = 5; // Force recovery if too many errors during cooldown
   const COOLDOWN_LOG_INTERVAL = 5000; // Emit max one cooldown log per source every 5 seconds
   const MAC_ERROR_DEDUP_WINDOW = 1500; // Avoid double-counting same Bad MAC signal from multiple event paths
+  const DECRYPT_LOG_INTERVAL = readBoundedPositiveInt(
+    'WA_BAILEYS_DECRYPT_LOG_INTERVAL_MS',
+    60000,
+    { min: 5000, max: 300000 }
+  );
+  const maxSessionRepairAttempts = readBoundedPositiveInt(
+    'WA_BAILEYS_MAX_SESSION_REPAIR_ATTEMPTS',
+    3,
+    { min: 1, max: 10 }
+  );
+  const sessionRepairWindowMs = readBoundedPositiveInt(
+    'WA_BAILEYS_SESSION_REPAIR_WINDOW_MS',
+    3600000,
+    { min: 60000, max: 86400000 }
+  );
+  const pairingPhoneNumber = String(process.env.WA_BAILEYS_PAIRING_PHONE || '')
+    .replace(/\D/g, '');
   let lastMacErrorSignature = null;
   let lastMacErrorSignatureTime = 0;
+  let sessionRepairWindowStartedAt = 0;
+  let sessionRepairAttempts = 0;
+  let authRepairRequired = false;
+  let lastNativeRetryNoticeAt = 0;
+  const repairedSignalSessions = new Set();
+  const repairingSignalSessions = new Set();
   const cooldownLogState = new Map();
+  const decryptLogState = { lastLogAt: 0, suppressedCount: 0 };
 
   const BAD_MAC_CATEGORY_PATTERNS = [
     {
       category: 'bad-mac-decrypt',
       patterns: ['failed to decrypt message with any known session'],
       canonicalText: 'failed to decrypt message with any known session',
+    },
+    {
+      category: 'signal-session-mismatch',
+      patterns: ['no matching sessions found for message'],
+      canonicalText: 'Signal session mismatch',
+    },
+    {
+      category: 'signal-future-counter',
+      patterns: ['over 2000 messages into the future'],
+      canonicalText: 'Signal session counter is too far ahead',
     },
     {
       category: 'bad-mac-session-error',
@@ -155,7 +280,7 @@ export async function createBaileysClient(clientId = 'wa-admin') {
     {
       category: 'bad-mac-decrypt',
       patterns: ['bad mac'],
-      canonicalText: 'bad mac',
+      canonicalText: 'Bad MAC',
     },
   ];
 
@@ -210,6 +335,75 @@ export async function createBaileysClient(clientId = 'wa-admin') {
   const flushCooldownSuppressionSummary = () => {
     for (const [source, state] of cooldownLogState.entries()) {
       emitSuppressedCooldownSummary(source, state);
+    }
+  };
+
+  const logDecryptErrorThrottled = (message) => {
+    const now = Date.now();
+    if (now - decryptLogState.lastLogAt < DECRYPT_LOG_INTERVAL) {
+      decryptLogState.suppressedCount += 1;
+      return;
+    }
+
+    if (decryptLogState.suppressedCount > 0) {
+      console.warn(
+        `[BAILEYS] Suppressed ${decryptLogState.suppressedCount} duplicate decrypt logs ` +
+          `during the last ${Math.round(DECRYPT_LOG_INTERVAL / 1000)}s`
+      );
+      decryptLogState.suppressedCount = 0;
+    }
+
+    decryptLogState.lastLogAt = now;
+    console.error('[BAILEYS-LOGGER] Bad MAC error detected:', message);
+  };
+
+  const quarantineAndDeleteSignalSessions = async (sessionIds, reason) => {
+    if (!targetedSignalSessionRepair || !authKeyStore || sessionIds.length === 0) {
+      return false;
+    }
+
+    const validSessionIds = sessionIds.filter(
+      (sessionId) =>
+        /^\d+\.\d+$/.test(sessionId) &&
+        !repairedSignalSessions.has(sessionId) &&
+        !repairingSignalSessions.has(sessionId)
+    );
+    if (validSessionIds.length === 0) {
+      return false;
+    }
+    validSessionIds.forEach((sessionId) => repairingSignalSessions.add(sessionId));
+
+    try {
+      const quarantinePath = path.join(sessionPath, '.session-quarantine');
+      await fs.promises.mkdir(quarantinePath, { recursive: true, mode: 0o700 });
+
+      for (const sessionId of validSessionIds) {
+        const sessionFileName = `session-${sessionId}.json`;
+        const sourcePath = path.join(sessionPath, sessionFileName);
+        const backupPath = path.join(quarantinePath, `${Date.now()}-${sessionFileName}`);
+
+        try {
+          await fs.promises.copyFile(sourcePath, backupPath);
+          await fs.promises.chmod(backupPath, 0o600);
+        } catch (error) {
+          if (error?.code !== 'ENOENT') {
+            throw error;
+          }
+        }
+      }
+
+      await authKeyStore.set({
+        session: Object.fromEntries(validSessionIds.map((sessionId) => [sessionId, null])),
+      });
+      validSessionIds.forEach((sessionId) => repairedSignalSessions.add(sessionId));
+
+      console.warn(
+        `[BAILEYS] Quarantined and removed ${validSessionIds.length} peer Signal session key(s) ` +
+          `after ${reason}; the authenticated device session remains intact.`
+      );
+      return true;
+    } finally {
+      validSessionIds.forEach((sessionId) => repairingSignalSessions.delete(sessionId));
     }
   };
 
@@ -325,18 +519,71 @@ export async function createBaileysClient(clientId = 'wa-admin') {
     await removeSessionLock();
   };
 
+  const markAuthRepairRequired = async (reason) => {
+    if (authRepairRequired) return;
+    authRepairRequired = true;
+    stopped = true;
+    connectionState = 'AUTH_REPAIR_REQUIRED';
+    emitter.fatalInitError = {
+      code: 'WA_AUTH_REPAIR_REQUIRED',
+      message: 'WhatsApp Signal session requires manual re-pairing',
+      reason,
+      timestamp: Date.now(),
+    };
+    console.error(
+      `[BAILEYS][FATAL] AUTH_REPAIR_REQUIRED for clientId=${clientId}: ${reason}. ` +
+        'Automatic reconnect stopped; backup the auth directory and pair again.'
+    );
+    if (reconnectTimeout) {
+      clearTimeout(reconnectTimeout);
+      reconnectTimeout = null;
+    }
+    if (sock) {
+      const socketToClose = sock;
+      sock = null;
+      socketGeneration += 1;
+      try {
+        socketToClose.end();
+      } catch (err) {
+        console.warn('[BAILEYS] Error closing socket after auth repair request:', err?.message || err);
+      }
+    }
+    await releaseSessionLock();
+    emitter.emit('auth_failure', 'AUTH_REPAIR_REQUIRED');
+  };
+
   /**
    * Handle Bad MAC errors detected in logger output or message processing
    * @param {string} errorMsg - The error message
    * @param {string} source - Source of the error ('logger' or 'message')
    * @param {string} [senderJid] - JID of the sender (for message-level errors)
    */
-  const handleBadMacError = (errorMsg, source = 'logger', senderJid = null) => {
+  const handleBadMacError = (
+    errorMsg,
+    source = 'logger',
+    senderJid = null,
+    signalSessionIds = []
+  ) => {
     const now = Date.now();
     const normalizedError = normalizeBadMacErrorText(errorMsg);
     const { errorCategory, errorCoreText } = extractBadMacCategory(normalizedError);
     const senderKey = senderJid || '';
-    const errorSignature = `${senderKey}|${source}|${errorCategory}`;
+    const errorSignature = `${senderKey}|${errorCategory}|${signalSessionIds.join(',')}`;
+
+    if (
+      targetedSignalSessionRepair &&
+      signalSessionIds.length > 0 &&
+      ['bad-mac-decrypt', 'signal-session-mismatch', 'signal-future-counter'].includes(
+        errorCategory
+      )
+    ) {
+      void quarantineAndDeleteSignalSessions(signalSessionIds, errorCategory).catch((error) => {
+        console.error(
+          '[BAILEYS] Targeted Signal session repair failed:',
+          error?.message || error
+        );
+      });
+    }
 
     if (
       lastMacErrorSignature &&
@@ -441,8 +688,40 @@ export async function createBaileysClient(clientId = 'wa-admin') {
                          (isRapidError && consecutiveMacErrors >= 1) ||
                          isBurstError ||
                          isForcedRecovery;
+
+    if (shouldRecover && !autoRecoverDecryptErrors) {
+      if (now - lastNativeRetryNoticeAt >= DECRYPT_LOG_INTERVAL) {
+        console.warn(
+          '[BAILEYS] Decrypt/session mismatch detected; keeping the socket online so ' +
+            'Baileys can request fresh peer keys through its native retry flow. ' +
+            'Set WA_BAILEYS_AUTO_RECOVER_DECRYPT_ERRORS=true only for an operator-controlled fallback.'
+        );
+        lastNativeRetryNoticeAt = now;
+      }
+      consecutiveMacErrors = 0;
+      errorsDuringCooldown = 0;
+      lastMacErrorTime = 0;
+      return;
+    }
     
     if (shouldRecover && !reinitInProgress) {
+      if (
+        sessionRepairWindowStartedAt === 0 ||
+        now - sessionRepairWindowStartedAt > sessionRepairWindowMs
+      ) {
+        sessionRepairWindowStartedAt = now;
+        sessionRepairAttempts = 0;
+      }
+      sessionRepairAttempts += 1;
+
+      if (sessionRepairAttempts > maxSessionRepairAttempts) {
+        void markAuthRepairRequired(
+          `${sessionRepairAttempts} decrypt recovery attempts within ` +
+            `${Math.round(sessionRepairWindowMs / 60000)} minutes`
+        );
+        return;
+      }
+
       let reason;
       if (isForcedRecovery) {
         reason = `${errorsDuringCooldown} Bad MAC errors during cooldown - forced recovery`;
@@ -461,7 +740,13 @@ export async function createBaileysClient(clientId = 'wa-admin') {
       lastRecoveryAttemptTime = now;
       errorsDuringCooldown = 0; // Reset cooldown counter since we're attempting recovery
       
-      // Schedule reinitialization asynchronously to avoid blocking
+      // Schedule reinitialization asynchronously to avoid blocking.
+      // A Bad MAC indicates a Signal-session/key-sync problem, not proof that
+      // the WhatsApp login is invalid. Clearing the whole auth directory here
+      // invalidates the linked device and causes a reconnect/login storm,
+      // making the outbox fail while the socket is not ready. Keep auth state
+      // for automatic recovery; explicit reinitialize({ clearAuthSession:
+      // true }) remains available for a real logout/manual re-pair.
       // For burst errors and forced recovery, use immediate execution; for others, use setImmediate
       const executeRecovery = async () => {
         if (!reinitInProgress) {
@@ -469,7 +754,7 @@ export async function createBaileysClient(clientId = 'wa-admin') {
             await reinitializeClient(
               'bad-mac-error-decryption',
               reason,
-              { clearAuthSessionOverride: true }
+              { clearAuthSessionOverride: false }
             );
             consecutiveMacErrors = 0;
             lastMacErrorTime = 0;
@@ -503,6 +788,7 @@ export async function createBaileysClient(clientId = 'wa-admin') {
         // Intercept error-level logs to detect Bad MAC errors
         if (level >= 50) { // 50 = error level in Pino
           const stringCandidates = [];
+          let senderJid = null;
 
           for (const arg of inputArgs) {
             if (!arg) continue;
@@ -522,9 +808,11 @@ export async function createBaileysClient(clientId = 'wa-admin') {
             }
 
             if (typeof arg === 'object') {
+              senderJid ||= arg.key?.remoteJid || arg.msg?.key?.remoteJid || null;
               if (arg.msg) stringCandidates.push(arg.msg);
               if (arg.message) stringCandidates.push(arg.message);
               if (arg.err?.message) stringCandidates.push(arg.err.message);
+              if (arg.err?.stack) stringCandidates.push(arg.err.stack);
 
               try {
                 stringCandidates.push(JSON.stringify(arg));
@@ -538,8 +826,11 @@ export async function createBaileysClient(clientId = 'wa-admin') {
             .map((candidate) => String(candidate).trim().toLowerCase())
             .filter(Boolean);
           const combinedErrorText = normalizedCandidates.join(' | ');
+          const signalSessionIds = extractSignalSessionIds(combinedErrorText);
           const badMacPatterns = [
             'failed to decrypt message with any known session',
+            'no matching sessions found for message',
+            'over 2000 messages into the future',
             'session error',
             'bad mac',
           ];
@@ -547,10 +838,14 @@ export async function createBaileysClient(clientId = 'wa-admin') {
 
           if (matchedPattern) {
             // Handle Bad MAC error asynchronously (single trigger per log event)
-            setImmediate(() => handleBadMacError(combinedErrorText, 'logger'));
-            console.warn(`[BAILEYS-LOGGER] Matched pattern "${matchedPattern}", forwarding to Bad MAC handler`);
+            setImmediate(() =>
+              handleBadMacError(combinedErrorText, 'logger', senderJid, signalSessionIds)
+            );
+            if (debugLoggingEnabled) {
+              console.warn(`[BAILEYS-LOGGER] Matched pattern "${matchedPattern}", forwarding to Bad MAC handler`);
+            }
             // Always log Bad MAC errors to console for visibility
-            console.error('[BAILEYS-LOGGER] Bad MAC error detected:', combinedErrorText);
+            logDecryptErrorThrottled(combinedErrorText);
             // Don't let Pino log it again
             return undefined;
           }
@@ -566,16 +861,60 @@ export async function createBaileysClient(clientId = 'wa-admin') {
     }
   });
 
+  const scheduleReconnect = (reason = 'connection-close') => {
+    if (stopped || reinitInProgress || reconnectTimeout) {
+      return;
+    }
+
+    const delayMs = Math.min(
+      reconnectMaxDelayMs,
+      reconnectBaseDelayMs * 2 ** Math.min(reconnectAttempts, 6)
+    );
+    reconnectAttempts += 1;
+    console.warn(
+      `[BAILEYS] Reconnect scheduled for clientId=${clientId} in ${delayMs}ms ` +
+        `(attempt=${reconnectAttempts}, reason=${reason})`
+    );
+
+    reconnectTimeout = setTimeout(async () => {
+      reconnectTimeout = null;
+      if (stopped || reinitInProgress) return;
+
+      try {
+        await startConnect('auto-reconnect');
+      } catch (err) {
+        console.error(
+          `[BAILEYS] Reconnect attempt failed for clientId=${clientId}:`,
+          err?.message || err
+        );
+        scheduleReconnect('connect-error');
+      }
+    }, delayMs);
+
+    if (typeof reconnectTimeout.unref === 'function') {
+      reconnectTimeout.unref();
+    }
+  };
+
   /**
    * Initialize and connect the Baileys client
    */
   const startConnect = async (trigger = 'connect') => {
+    if (stopped && trigger === 'auto-reconnect') {
+      return null;
+    }
+
+    if (connectionState === 'CONNECTED' && sock) {
+      return sock;
+    }
+
     if (connectInProgress) {
       console.log(`[BAILEYS] Connection already in progress for clientId=${clientId}`);
       return connectInProgress;
     }
 
     connectStartedAt = Date.now();
+    connectionState = 'CONNECTING';
     console.log(`[BAILEYS] Starting connection for clientId=${clientId} (trigger: ${trigger})`);
 
     connectInProgress = (async () => {
@@ -584,44 +923,89 @@ export async function createBaileysClient(clientId = 'wa-admin') {
 
         // Load auth state from file system
         console.log(`[BAILEYS] Loading auth state from: ${sessionPath}`);
-        const { state, saveCreds } = await useMultiFileAuthState(sessionPath);
+        const { state, saveCreds } = await withOperationTimeout(
+          useMultiFileAuthState(sessionPath),
+          connectTimeoutMs,
+          'auth state initialization'
+        );
         console.log(`[BAILEYS] Auth state loaded successfully`);
         
         // Fetch latest Baileys version
-        const { version, isLatest } = await fetchLatestBaileysVersion();
-        console.log(`[BAILEYS] Using WA version ${version.join('.')}, isLatest: ${isLatest}`);
+        let versionConfig = {};
+        try {
+          const { version, isLatest } = await withOperationTimeout(
+            fetchLatestBaileysVersion(),
+            connectTimeoutMs,
+            'WA version lookup'
+          );
+          versionConfig = { version };
+          console.log(`[BAILEYS] Using WA version ${version.join('.')}, isLatest: ${isLatest}`);
+        } catch (versionError) {
+          console.warn(
+            '[BAILEYS] Failed to fetch latest WA version; using Baileys bundled default:',
+            versionError?.message || versionError
+          );
+        }
 
         // Create socket
-        sock = makeWASocket({
-          version,
+        const currentGeneration = ++socketGeneration;
+        const cachedSignalKeyStore = makeCacheableSignalKeyStore(state.keys, logger);
+        authKeyStore = cachedSignalKeyStore;
+        const currentSocket = makeWASocket({
+          ...versionConfig,
           logger,
           printQRInTerminal: false,
           auth: {
             creds: state.creds,
-            keys: makeCacheableSignalKeyStore(state.keys, logger),
+            keys: cachedSignalKeyStore,
           },
           browser: Browsers.ubuntu('Chrome'),
           generateHighQualityLinkPreview: true,
+          connectTimeoutMs,
+          defaultQueryTimeoutMs: queryTimeoutMs,
+          keepAliveIntervalMs,
+          markOnlineOnConnect: false,
+          syncFullHistory: false,
         });
+        sock = currentSocket;
 
         // Save credentials whenever they are updated
-        sock.ev.on('creds.update', saveCreds);
+        currentSocket.ev.on('creds.update', (...args) => {
+          if (stopped || currentGeneration !== socketGeneration || sock !== currentSocket) return;
+          return saveCreds(...args);
+        });
 
         // Connection state updates
-        sock.ev.on('connection.update', async (update) => {
+        currentSocket.ev.on('connection.update', async (update) => {
+          if (stopped || currentGeneration !== socketGeneration || sock !== currentSocket) return;
           const { connection, lastDisconnect, qr } = update;
+
+          if (connection === 'connecting') {
+            connectionState = 'CONNECTING';
+          }
 
           // QR code
           if (qr) {
+            connectionState = 'AWAITING_QR';
             console.log('[BAILEYS] QR Code received');
             emitter.emit('qr', qr);
           }
 
           // Connection opened
           if (connection === 'open') {
+            connectionState = 'CONNECTED';
+            reconnectAttempts = 0;
+            badSessionRecoveryAttempts = 0;
+            emitter.fatalInitError = null;
+            if (reconnectTimeout) {
+              clearTimeout(reconnectTimeout);
+              reconnectTimeout = null;
+            }
             console.log('[BAILEYS] Connection opened successfully');
             consecutiveMacErrors = 0; // Reset counter on successful connection
             lastMacErrorTime = 0; // Reset timestamp
+            lastMacErrorSignature = null;
+            lastMacErrorSignatureTime = 0;
             errorsDuringCooldown = 0; // Reset cooldown error counter
             emitter.emit('authenticated');
             emitter.emit('ready');
@@ -629,9 +1013,15 @@ export async function createBaileysClient(clientId = 'wa-admin') {
 
           // Connection closed
           if (connection === 'close') {
-            const statusCode = lastDisconnect?.error?.output?.statusCode;
+            const statusCode =
+              lastDisconnect?.error?.output?.statusCode ??
+              lastDisconnect?.error?.statusCode ??
+              lastDisconnect?.error?.data?.statusCode;
             const isLoggedOut = statusCode === DisconnectReason.loggedOut;
-            const shouldReconnect = !isLoggedOut;
+            const isConnectionReplaced = statusCode === DisconnectReason.connectionReplaced;
+            const isBadSession = statusCode === DisconnectReason.badSession && !isLoggedOut;
+            const shouldReconnect = !isLoggedOut && !isConnectionReplaced && !isBadSession;
+            connectionState = 'DISCONNECTED';
             
             console.log(
               `[BAILEYS] Connection closed (statusCode: ${statusCode}, shouldReconnect: ${shouldReconnect})`
@@ -640,17 +1030,56 @@ export async function createBaileysClient(clientId = 'wa-admin') {
             const reason = getDisconnectReason(statusCode);
             emitter.emit('disconnected', reason);
 
-            // If logged out, reinitialize with cleared session to show QR code again
+            // Do not silently destroy auth or start an unattended re-pair after
+            // logout. Preserve the evidence and require an operator decision.
             if (isLoggedOut && !reinitInProgress) {
-              console.log('[BAILEYS] Logged out detected, reinitializing with cleared session...');
-              try {
-                await reinitializeClient('logged-out', 'User logged out', { clearAuthSessionOverride: true });
-              } catch (err) {
-                console.error('[BAILEYS] Failed to reinitialize after logout:', err?.message || err);
+              if (autoClearAuthOnLogout) {
+                console.warn('[BAILEYS] Logged out detected; explicit auto-clear policy is enabled.');
+                try {
+                  await reinitializeClient('logged-out', 'User logged out', { clearAuthSessionOverride: true });
+                } catch (err) {
+                  console.error('[BAILEYS] Failed to reinitialize after logout:', err?.message || err);
+                }
+              } else {
+                await markAuthRepairRequired(
+                  'WhatsApp reported LOGGED_OUT; auth preserved and automatic re-pair disabled'
+                );
+              }
+            } else if (isBadSession && !reinitInProgress) {
+              // A single 'badSession' close from Baileys does not always mean the
+              // credentials are truly invalid (observed: transient closes with
+              // statusCode 500 that recover after a normal reconnect). Attempt an
+              // in-place reinitialize (auth kept intact) before declaring auth
+              // failure, to avoid unnecessary manual re-authentication and outbox
+              // dead-lettering during transient WhatsApp-side hiccups.
+              badSessionRecoveryAttempts += 1;
+              const attemptLabel = `${badSessionRecoveryAttempts}/${maxBadSessionRecoveryAttempts}`;
+
+              if (badSessionRecoveryAttempts <= maxBadSessionRecoveryAttempts) {
+                console.warn(
+                  `[BAILEYS] Bad session detected for clientId=${clientId}. ` +
+                    `Attempting in-place reinitialize (${attemptLabel}) before declaring auth failure.`
+                );
+                try {
+                  await reinitializeClient('bad-session', reason, { clearAuthSessionOverride: false });
+                } catch (err) {
+                  console.error('[BAILEYS] Failed bad-session reinitialize:', err?.message || err);
+                  emitter.emit('auth_failure', 'BAD_SESSION');
+                  await releaseSessionLock();
+                }
+              } else {
+                console.error(
+                  `[BAILEYS] Bad session persisted after ${maxBadSessionRecoveryAttempts} recovery attempts ` +
+                    `for clientId=${clientId}. Manual re-authentication is required.`
+                );
+                emitter.emit('auth_failure', 'BAD_SESSION');
+                await releaseSessionLock();
               }
             } else if (shouldReconnect && !reinitInProgress) {
-              console.log('[BAILEYS] Attempting to reconnect...');
-              reconnectTimeout = setTimeout(() => startConnect('auto-reconnect'), 3000);
+              scheduleReconnect(reason);
+            } else if (isConnectionReplaced) {
+              emitter.emit('auth_failure', 'CONNECTION_REPLACED');
+              await releaseSessionLock();
             }
           }
 
@@ -671,7 +1100,8 @@ export async function createBaileysClient(clientId = 'wa-admin') {
         });
 
         // Message events
-        sock.ev.on('messages.upsert', async ({ messages, type }) => {
+        currentSocket.ev.on('messages.upsert', async ({ messages, type }) => {
+          if (stopped || currentGeneration !== socketGeneration || sock !== currentSocket) return;
           if (type !== 'notify') return;
 
           for (const msg of messages) {
@@ -733,9 +1163,23 @@ export async function createBaileysClient(clientId = 'wa-admin') {
           }
         });
 
+        if (!state.creds.registered && pairingPhoneNumber) {
+          setTimeout(async () => {
+            if (stopped || currentGeneration !== socketGeneration || sock !== currentSocket) return;
+            try {
+              const pairingCode = await currentSocket.requestPairingCode(pairingPhoneNumber);
+              emitter.emit('pairing_code', pairingCode);
+              console.log('[BAILEYS] Pairing code generated and emitted to the local operator channel.');
+            } catch (err) {
+              console.error('[BAILEYS] Pairing code request failed:', err?.message || err);
+            }
+          }, 1500).unref?.();
+        }
+
         console.log(`[BAILEYS] Client initialized for clientId=${clientId}`);
         
       } catch (error) {
+        connectionState = 'DISCONNECTED';
         console.error(`[BAILEYS] Connection error for clientId=${clientId}:`, error.message);
         if (error?.code === 'WA_BAILEYS_SHARED_SESSION_LOCK') {
           const lockOwnerPid = error?.ownerPid || 'unknown';
@@ -830,6 +1274,7 @@ export async function createBaileysClient(clientId = 'wa-admin') {
     const shouldClearSession = options?.clearAuthSessionOverride ?? clearAuthSession;
     const clearSessionLabel = shouldClearSession ? ' (clear session)' : '';
     reinitInProgress = true;
+    stopped = false;
 
     console.warn(
       `[BAILEYS] Reinitializing clientId=${clientId} after ${trigger}${
@@ -840,12 +1285,15 @@ export async function createBaileysClient(clientId = 'wa-admin') {
     try {
       // Close existing connection gracefully
       if (sock) {
+        const socketToClose = sock;
+        sock = null;
+        socketGeneration += 1;
+        connectionState = 'DISCONNECTED';
         try {
-          sock.end();
+          socketToClose.end();
         } catch (err) {
           console.warn('[BAILEYS] Error closing socket:', err?.message || err);
         }
-        sock = null;
       }
 
       // Clear reconnect timeout
@@ -926,7 +1374,10 @@ export async function createBaileysClient(clientId = 'wa-admin') {
   // PUBLIC API
   // ======================
 
-  emitter.connect = async () => startConnect('connect');
+  emitter.connect = async () => {
+    stopped = false;
+    return startConnect('connect');
+  };
 
   emitter.reinitialize = async (options = {}) => {
     const safeOptions = options && typeof options === 'object' ? options : {};
@@ -940,13 +1391,18 @@ export async function createBaileysClient(clientId = 'wa-admin') {
   };
 
   emitter.disconnect = async () => {
+    stopped = true;
+    connectionState = 'DISCONNECTED';
+    reconnectAttempts = 0;
+    socketGeneration += 1;
     if (reconnectTimeout) {
       clearTimeout(reconnectTimeout);
       reconnectTimeout = null;
     }
     if (sock) {
-      sock.end();
+      const socketToClose = sock;
       sock = null;
+      socketToClose.end();
     }
     await releaseSessionLock();
   };
@@ -958,7 +1414,11 @@ export async function createBaileysClient(clientId = 'wa-admin') {
     }
 
     try {
-      const [result] = await sock.onWhatsApp(phone);
+      const [result] = await withOperationTimeout(
+        sock.onWhatsApp(phone),
+        queryTimeoutMs,
+        'number lookup'
+      );
       return result?.exists ? result.jid : null;
     } catch (err) {
       console.warn('[BAILEYS] getNumberId failed:', err?.message || err);
@@ -986,31 +1446,38 @@ export async function createBaileysClient(clientId = 'wa-admin') {
   };
 
   emitter.sendMessage = async (jid, content, options = {}) => {
-    if (!sock) {
-      throw new Error('[BAILEYS] Socket not initialized');
+    if (!sock || connectionState !== 'CONNECTED') {
+      const error = new Error('[BAILEYS] Socket is not connected');
+      error.code = 'WA_BAILEYS_NOT_READY';
+      error.retryable = true;
+      throw error;
     }
 
     const safeOptions = options && typeof options === 'object' ? options : {};
 
     try {
       let sentMsg;
-      let messagePreview = '';
-
       // Handle document sending
       if (content && typeof content === 'object' && 'document' in content) {
-        messagePreview = `document: ${content.fileName || 'unnamed'}`;
         console.log(`[BAILEYS] Sending document to ${jid}: ${content.fileName || 'unnamed'}`);
-        sentMsg = await sock.sendMessage(jid, {
-          document: content.document,
-          mimetype: content.mimetype || 'application/octet-stream',
-          fileName: content.fileName || 'document',
-        });
+        sentMsg = await withOperationTimeout(
+          sock.sendMessage(jid, {
+            document: content.document,
+            mimetype: content.mimetype || 'application/octet-stream',
+            fileName: content.fileName || 'document',
+          }),
+          queryTimeoutMs,
+          'document send'
+        );
       } else {
         // Handle text messages
         const text = typeof content === 'string' ? content : content?.text ?? '';
-        messagePreview = text.length > 64 ? text.substring(0, 64) + '...' : text;
-        console.log(`[BAILEYS] Sending text message to ${jid}: ${messagePreview}`);
-        sentMsg = await sock.sendMessage(jid, { text });
+        console.log(`[BAILEYS] Sending text message to ${jid} (${text.length} chars)`);
+        sentMsg = await withOperationTimeout(
+          sock.sendMessage(jid, { text }),
+          queryTimeoutMs,
+          'message send'
+        );
       }
 
       const messageId = sentMsg?.key?.id || '';
@@ -1022,7 +1489,13 @@ export async function createBaileysClient(clientId = 'wa-admin') {
       console.error('[BAILEYS] sendMessage failed:', err?.message || err);
       const error = new Error(`sendMessage failed: ${err?.message || err}`);
       error.jid = jid;
-      error.retryable = false;
+      error.retryable =
+        connectionState !== 'CONNECTED' ||
+        err?.code === 'WA_BAILEYS_OPERATION_TIMEOUT' ||
+        ['ECONNRESET', 'ETIMEDOUT', 'EAI_AGAIN', 'ECONNABORTED'].includes(err?.code) ||
+        err?.output?.statusCode === DisconnectReason.connectionClosed ||
+        err?.output?.statusCode === DisconnectReason.connectionLost ||
+        err?.output?.statusCode === DisconnectReason.timedOut;
       throw error;
     }
   };
@@ -1030,12 +1503,13 @@ export async function createBaileysClient(clientId = 'wa-admin') {
   emitter.onMessage = (handler) => emitter.on('message', handler);
   emitter.onDisconnect = (handler) => emitter.on('disconnected', handler);
 
-  emitter.isReady = async () => sock !== null && sock.user !== undefined;
+  emitter.isReady = async () => connectionState === 'CONNECTED' && sock !== null;
 
   emitter.getState = async () => {
-    if (!sock) return 'DISCONNECTED';
-    if (sock.user) return 'CONNECTED';
-    return 'OPENING';
+    if (connectionState === 'CONNECTED' || (sock && sock.user)) return 'CONNECTED';
+    if (connectionState === 'AWAITING_QR') return 'AWAITING_QR';
+    if (connectionState === 'CONNECTING' && sock) return 'OPENING';
+    return 'DISCONNECTED';
   };
 
   emitter.sendSeen = async (jid) => {
@@ -1083,6 +1557,13 @@ export async function createBaileysClient(clientId = 'wa-admin') {
   emitter.fatalInitError = null;
 
   const shutdownHandler = () => {
+    stopped = true;
+    connectionState = 'DISCONNECTED';
+    socketGeneration += 1;
+    if (reconnectTimeout) {
+      clearTimeout(reconnectTimeout);
+      reconnectTimeout = null;
+    }
     clearInterval(cooldownSummaryInterval);
     flushCooldownSuppressionSummary();
     releaseSessionLock().catch((err) => {

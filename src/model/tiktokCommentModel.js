@@ -163,6 +163,7 @@ export const findByVideoId = getCommentsByVideoId;
 export async function saveCommentSnapshotAudit({
   video_id,
   usernames = [],
+  observedUsernames = [],
   snapshotWindowStart,
   snapshotWindowEnd,
   capturedAt = new Date(),
@@ -177,9 +178,18 @@ export async function saveCommentSnapshotAudit({
     ? usernames.filter(Boolean)
     : [];
   const result = await query(
-    `INSERT INTO tiktok_comment_audit (video_id, usernames, snapshot_window_start, snapshot_window_end, captured_at)
-     VALUES ($1, $2, $3::timestamptz, $4::timestamptz, $5::timestamptz)`,
-    [video_id, JSON.stringify(normalizedUsernames), startParam, endParam, capturedParam]
+    `INSERT INTO tiktok_comment_audit
+      (video_id, usernames, observed_usernames,
+       snapshot_window_start, snapshot_window_end, captured_at)
+     VALUES ($1, $2, $3, $4::timestamptz, $5::timestamptz, $6::timestamptz)`,
+    [
+      video_id,
+      JSON.stringify(normalizedUsernames),
+      JSON.stringify(Array.isArray(observedUsernames) ? observedUsernames.filter(Boolean) : []),
+      startParam,
+      endParam,
+      capturedParam,
+    ]
   );
   return result.rowCount || 0;
 }
@@ -512,7 +522,16 @@ export async function getRekapKomentarByClient(
       u.user_id,
       u.title,
       u.nama,
-      u.tiktok AS username,
+      COALESCE((
+        SELECT usa.username
+        FROM user_social_accounts usa
+        WHERE usa.user_id = u.user_id
+          AND LOWER(usa.platform) = 'tiktok'
+          AND usa.is_active = TRUE
+          AND trim(coalesce(usa.username, '')) <> ''
+        ORDER BY usa.account_order ASC, usa.created_at ASC
+        LIMIT 1
+      ), u.tiktok) AS username,
       u.divisi,
       cl.nama AS client_name,
       cl.regional_id,
@@ -522,6 +541,14 @@ export async function getRekapKomentarByClient(
     JOIN clients cl ON cl.client_id = u.client_id
     LEFT JOIN comment_counts cc
       ON lower(replace(trim(coalesce(u.tiktok, '')), '@', '')) = cc.username
+      OR EXISTS (
+        SELECT 1
+        FROM user_social_accounts usa
+        WHERE usa.user_id = u.user_id
+          AND LOWER(usa.platform) = 'tiktok'
+          AND usa.is_active = TRUE
+          AND lower(replace(trim(coalesce(usa.username, '')), '@', '')) = cc.username
+      )
     CROSS JOIN total_posts tp
     WHERE u.status = true
       AND ${userWhere}
