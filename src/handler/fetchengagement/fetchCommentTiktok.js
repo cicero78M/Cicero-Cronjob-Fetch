@@ -144,7 +144,7 @@ async function resolveSpecialUserPolicy(clientId, jakartaDate, scope, observedTa
                 WHERE LOWER(REPLACE(TRIM(COALESCE(elem->>'username', TRIM(BOTH '"' FROM elem::text))), '@', '')) = $3
               ) AS liked_posts
          FROM scoped_posts sp
-         LEFT JOIN insta_like l ON l.shortcode = sp.shortcode
+         LEFT JOIN insta_attendance l ON l.shortcode = sp.shortcode
          LEFT JOIN LATERAL jsonb_array_elements(COALESCE(l.likes, '[]'::jsonb)) AS elem ON TRUE`,
       [clientId, jakartaDate, effectiveInstagram]
     )) || { rows: [] };
@@ -228,7 +228,7 @@ async function getEligibleExceptionTiktokUsers(clientId, jakartaDate, scope = {}
          LOWER(REPLACE(TRIM(COALESCE(elem->>'username', TRIM(BOTH '"' FROM elem::text))), '@', '')) AS username_ig,
          COUNT(DISTINCT l.shortcode) AS jumlah_like_user
        FROM scoped_posts sp
-       JOIN insta_like l ON l.shortcode = sp.shortcode
+       JOIN insta_attendance l ON l.shortcode = sp.shortcode
        JOIN LATERAL jsonb_array_elements(COALESCE(l.likes, '[]'::jsonb)) AS elem ON TRUE
        GROUP BY 1
      )

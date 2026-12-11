@@ -4,6 +4,7 @@ const mockGetClientsByRole = jest.fn();
 const mockGetUsersByDirektorat = jest.fn();
 
 jest.unstable_mockModule('../src/model/instaLikeModel.js', () => ({
+  getAttendanceUsernamesByShortcode: jest.fn(),
   getLikesByShortcode: jest.fn(),
 }));
 

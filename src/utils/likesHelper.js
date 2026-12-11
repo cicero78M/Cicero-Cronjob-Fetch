@@ -1,4 +1,4 @@
-import { getLikesByShortcode } from "../model/instaLikeModel.js";
+import { getAttendanceUsernamesByShortcode as getLikesByShortcode } from "../model/instaLikeModel.js";
 import { getClientsByRole, getUsersByDirektorat } from "../model/userModel.js";
 import { groupByDivision } from "./utilsHelper.js";
 

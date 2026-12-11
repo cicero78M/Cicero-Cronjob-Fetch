@@ -1,3 +1,4 @@
+import { handleFetchKomentarInstagram } from '../handler/fetchengagement/fetchCommentInstagram.js';
 import dotenv from "dotenv";
 dotenv.config();
 import pLimit from "p-limit";
@@ -338,13 +339,28 @@ export async function processClient(client, options = {}) {
   // Fetch Instagram likes
   if (hasInstagram && shouldFetchEngagementNow) {
     logMessage("likesRefresh", clientId, "refreshLikes", "start", null, null);
-    await handleFetchLikesInstagram(null, null, clientId);
-    logMessage("likesRefresh", clientId, "refreshLikes", "completed", null, null);
+    const likesResult = await handleFetchLikesInstagram(null, null, clientId);
+    const likesState = likesResult?.failed ? "failed" : likesResult?.partial ? "partial" : "completed";
+    logMessage("likesRefresh", clientId, "refreshLikes", likesState, null, null,
+      likesResult ? JSON.stringify(likesResult) : "No Instagram posts");
   } else {
     logMessage("likesRefresh", clientId, "refreshLikes", "skipped", null, null,
       !hasInstagram
         ? "Instagram account inactive"
         : "outside engagement slot for client profile");
+  }
+
+  // Instagram attendance accepts a like OR a comment on each assigned post.
+  if (hasInstagram && shouldFetchEngagementNow) {
+    logMessage("instagramCommentsRefresh", clientId, "refreshInstagramComments", "start", null, null);
+    try {
+      const result = await handleFetchKomentarInstagram(null, null, clientId);
+      logMessage("instagramCommentsRefresh", clientId, "refreshInstagramComments",
+        result.failed ? "failed" : result.partial ? "partial" : "completed", null, null, JSON.stringify(result));
+    } catch (error) {
+      // Comment failures must not suppress existing TikTok refresh or task delivery.
+      logMessage("instagramCommentsRefresh", clientId, "refreshInstagramComments", "failed", null, null, error.message);
+    }
   }
 
   // Fetch TikTok comments

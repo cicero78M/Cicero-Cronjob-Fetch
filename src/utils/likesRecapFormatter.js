@@ -77,13 +77,13 @@ export function formatLikesRecapResponse(rowsInput, totalPostsInput) {
 
     const badges = [];
     if (status === "sudah") {
-      badges.push("✅ Semua konten pada periode ini sudah di-like.");
+      badges.push("✅ Semua konten pada periode ini sudah di-like atau dikomentari.");
     }
     if (status === "kurang") {
-      badges.push("⚠️ Masih ada konten yang belum di-like.");
+      badges.push("⚠️ Masih ada konten yang belum di-like atau dikomentari.");
     }
     if (status === "belum") {
-      badges.push("⏳ Belum ada like pada periode ini.");
+      badges.push("⏳ Belum terdeteksi like atau komentar pada periode ini.");
     }
     if (status === "no_posts") {
       badges.push("ℹ️ Tidak ada konten yang perlu di-like pada periode ini.");
@@ -174,15 +174,15 @@ export function formatLikesRecapResponse(rowsInput, totalPostsInput) {
 
   const insights = [];
   if (distribution.sudah > 0) {
-    insights.push(`✅ ${distribution.sudah} akun sudah me-like semua konten yang tersedia.`);
+    insights.push(`✅ ${distribution.sudah} akun sudah memberi like atau komentar pada semua konten yang tersedia.`);
   }
   if (distribution.kurang > 0) {
     insights.push(
-      `⚠️ ${distribution.kurang} akun masih kekurangan like pada sebagian konten.`
+      `⚠️ ${distribution.kurang} akun masih belum memberi like atau komentar pada sebagian konten.`
     );
   }
   if (distribution.belum > 0) {
-    insights.push(`⏳ ${distribution.belum} akun belum memberikan like sama sekali.`);
+    insights.push(`⏳ ${distribution.belum} akun belum terdeteksi memberi like atau komentar.`);
   }
   if (distribution.noUsername > 0) {
     insights.push(`❗ ${distribution.noUsername} akun belum memiliki username Instagram.`);
@@ -195,17 +195,17 @@ export function formatLikesRecapResponse(rowsInput, totalPostsInput) {
     {
       status: "sudah",
       label: "Sudah",
-      description: "Semua konten pada periode ini telah di-like.",
+      description: "Semua konten pada periode ini telah di-like atau dikomentari.",
     },
     {
       status: "kurang",
       label: "Kurang",
-      description: "Sudah melakukan like tetapi masih ada konten yang belum di-like.",
+      description: "Sudah melakukan like atau komentar tetapi masih ada konten yang belum di-like atau dikomentari.",
     },
     {
       status: "belum",
       label: "Belum",
-      description: "Belum memberikan like pada periode ini.",
+      description: "Belum terdeteksi like atau komentar pada periode ini.",
     },
     {
       status: "no_username",
@@ -220,6 +220,7 @@ export function formatLikesRecapResponse(rowsInput, totalPostsInput) {
   ];
 
   return {
+    attendanceRule: "like_or_comment_per_post",
     data: processedRows,
     chartHeight,
     totalPosts,

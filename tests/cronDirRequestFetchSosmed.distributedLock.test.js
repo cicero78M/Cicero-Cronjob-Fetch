@@ -1,3 +1,4 @@
+jest.unstable_mockModule('../src/handler/fetchengagement/fetchCommentInstagram.js', () => ({ handleFetchKomentarInstagram: jest.fn().mockResolvedValue({ stored: 0, failed: 0, partial: 0 }) }));
 import { jest } from '@jest/globals';
 
 process.env.JWT_SECRET = process.env.JWT_SECRET || 'test-secret';

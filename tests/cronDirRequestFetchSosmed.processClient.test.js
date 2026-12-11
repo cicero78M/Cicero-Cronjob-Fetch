@@ -1,3 +1,4 @@
+jest.unstable_mockModule('../src/handler/fetchengagement/fetchCommentInstagram.js', () => ({ handleFetchKomentarInstagram: jest.fn().mockResolvedValue({ stored: 0, failed: 0, partial: 0 }) }));
 import { jest } from '@jest/globals';
 
 const mockScheduleCronJob = jest.fn();
@@ -227,4 +228,18 @@ describe('client slot segment helper', () => {
     expect(shouldFetchPostsForClientAtJakartaParts(orgClient, { hour: 20, minute: 0 })).toBe(true);
     expect(shouldFetchPostsForClientAtJakartaParts(orgClient, { hour: 20, minute: 30 })).toBe(true);
   });
+});
+
+
+test('Instagram comment failure does not suppress remaining client task processing', async () => {
+  jest.useFakeTimers();
+  jest.setSystemTime(new Date('2026-01-01T12:00:00.000Z'));
+  const comments = await import('../src/handler/fetchengagement/fetchCommentInstagram.js');
+  comments.handleFetchKomentarInstagram.mockRejectedValueOnce(new Error('comment database unavailable'));
+  try {
+    await expect(processClient({ client_id: 'DITBINMAS', client_insta_status: true, client_tiktok_status: false }, {
+      forceEngagementOnly: true, schedulerStateByClient: new Map(), stateStorageHealthy: true,
+    })).resolves.toMatchObject({ clientId: 'DITBINMAS' });
+    expect(comments.handleFetchKomentarInstagram).toHaveBeenCalledWith(null, null, 'DITBINMAS');
+  } finally { jest.useRealTimers(); }
 });

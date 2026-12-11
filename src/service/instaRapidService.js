@@ -1,3 +1,6 @@
+import { URLSearchParams } from 'node:url';
+import { collectInstagramComments } from '../utils/instagramCommentCollector.js';
+import { parseInstagramLikesPage } from '../utils/instagramLikesPage.js';
 import axios from 'axios';
 import fetch from 'node-fetch';
 import { env } from '../config/env.js';
@@ -316,11 +319,11 @@ export async function fetchInstagramPostsByMonthToken(username, month, year) {
   });
 }
 
-export async function fetchInstagramLikesPage(shortcode, cursor = null) {
+export async function fetchInstagramLikesPage(shortcode, cursor = null, cursorParameter = 'cursor') {
   if (!shortcode) return { usernames: [], items: [], next_cursor: null, has_more: false };
   assertRapidApiKey();
   const params = new URLSearchParams({ code_or_id_or_url: shortcode });
-  if (cursor) params.append('cursor', cursor);
+  if (cursor) params.append(cursorParameter, cursor);
 
   const res = await fetchRapidApiResponse('v1/likes', params);
   if (!res.ok) {
@@ -330,19 +333,14 @@ export async function fetchInstagramLikesPage(shortcode, cursor = null) {
     throw err;
   }
   const data = await res.json();
-  const items = Array.isArray(data?.data?.items) ? data.data.items : [];
-  const usernames = items
-    .map(l => (l && l.username ? l.username : l))
-    .filter(Boolean);
-  const next_cursor = data?.data?.next_cursor || data?.data?.end_cursor || null;
-  const has_more = data?.data?.has_more || (next_cursor && next_cursor !== '');
-  return { usernames, items, next_cursor, has_more };
+  return parseInstagramLikesPage(data);
 }
 
 export async function fetchInstagramLikesPageRetry(
   shortcode,
   cursor = null,
-  retries = 3
+  retries = 3,
+  cursorParameter = 'cursor'
 ) {
   let attempt = 0;
   while (attempt < retries) {
@@ -350,7 +348,7 @@ export async function fetchInstagramLikesPageRetry(
       if (attempt > 0) {
         sendConsoleDebug('retry fetchInstagramLikesPage', { attempt, shortcode });
       }
-      return await fetchInstagramLikesPage(shortcode, cursor);
+      return await fetchInstagramLikesPage(shortcode, cursor, cursorParameter);
     } catch (err) {
       attempt++;
       if (attempt >= retries) throw err;
@@ -365,17 +363,28 @@ export async function fetchInstagramLikesPageRetry(
 }
 
 export async function fetchAllInstagramLikes(shortcode, maxPage = 20) {
-  const all = [];
-  let cursor = null;
-  let page = 0;
-  do {
-    const { usernames, next_cursor, has_more } = await fetchInstagramLikesPageRetry(shortcode, cursor);
-    if (!usernames.length) break;
-    all.push(...usernames);
-    cursor = next_cursor;
-    page++;
-    if (!has_more || !cursor || page >= maxPage) break;
-  } while (true);
+  const unique = new Set();
+  const seenCursors = new Set();
+  let cursor = null, cursorParameter = 'cursor', total = null, pages = 0;
+  let reason = 'unknown';
+  while (pages < maxPage) {
+    const result = await fetchInstagramLikesPageRetry(shortcode, cursor, 3, cursorParameter);
+    pages++;
+    for (const username of result.usernames) unique.add(username);
+    if (result.total !== null && result.total !== undefined) total = result.total;
+    if (!result.next_cursor) { reason = result.has_more ? 'missing_cursor' : 'no_next_page'; break; }
+    if (seenCursors.has(result.next_cursor)) { reason = 'repeated_cursor'; break; }
+    if (!result.usernames.length) { reason = 'empty_page'; break; }
+    seenCursors.add(result.next_cursor);
+    cursor = result.next_cursor;
+    cursorParameter = result.cursor_parameter;
+    reason = 'page_limit';
+  }
+  const all = [...unique];
+  const complete = total !== null && all.length >= total && reason === 'no_next_page';
+  all.fetchStatus = { shortcode, fetched: all.length, total, pages, complete, reason,
+    capturedAt: new Date().toISOString() };
+  console.log('[IG LIKES API STATUS]', JSON.stringify(all.fetchStatus));
   return all;
 }
 
@@ -465,4 +474,27 @@ export async function fetchInstagramPostInfo(code) {
   const params = new URLSearchParams({ code_or_id_or_url: code });
   const res = await axiosGetRapidApi('v1/post_info', params);
   return res.data?.data || null;
+}
+
+export async function fetchInstagramCommentsForAttendance(shortcode, options = {}) {
+  assertRapidApiKey();
+  return collectInstagramComments(shortcode, async ({ parentId, token }) => {
+    const params = new URLSearchParams({ code_or_id_or_url: shortcode });
+    if (parentId) params.set('comment_id', parentId);
+    if (token) params.set('pagination_token', token);
+    const path = parentId ? 'v1/comments_thread' : 'v1/comments';
+    for (let attempt = 0; attempt < 2; attempt++) {
+      try {
+        const response = await axios.get(`https://${RAPIDAPI_HOST}/${path}`, withAxiosTimeout({
+          params, headers: buildRapidApiHeaders(RAPIDAPI_HOST, RAPIDAPI_KEY), timeout: 30000,
+        }));
+        return response.data;
+      } catch (error) {
+        if (attempt === 1 || !(error.response?.status >= 500 || ['ECONNABORTED', 'ETIMEDOUT', 'ECONNRESET'].includes(error.code))) {
+          throw new Error(`Instagram comments request failed: ${error.response?.status || error.code || 'network_error'}`);
+        }
+        await new Promise(resolve => setTimeout(resolve, 1500));
+      }
+    }
+  }, options);
 }

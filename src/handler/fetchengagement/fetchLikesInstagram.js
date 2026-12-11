@@ -71,7 +71,15 @@ async function getExistingLikes(shortcode) {
  */
 async function fetchAndStoreLikes(shortcode, client_id = null, snapshotWindow = {}) {
   const allLikes = await fetchAllInstagramLikes(shortcode);
-  const uniqueLikes = [...new Set(allLikes.map(normalizeUsername))];
+  const status = allLikes.fetchStatus;
+  if (status && Number.isInteger(status.total) && status.total >= 0) {
+    await query("UPDATE insta_post SET like_count = $2 WHERE shortcode = $1", [shortcode, status.total]);
+  }
+  if (status && !status.complete) {
+    sendDebug({ tag: "IG FETCH LIKES PARTIAL", client_id: client_id || shortcode,
+      msg: `Daftar likes belum terverifikasi lengkap: ${JSON.stringify(status)}. Total gabungan DB bukan jumlah likes aktual.` });
+  }
+  const uniqueLikes = [...new Set(allLikes.map(normalizeUsername).filter(Boolean))];
   const exceptionUsers = await getAllExceptionUsers();
   const exceptionUsernames = exceptionUsers
     .map((u) => normalizeUsername(u.insta))
@@ -122,6 +130,7 @@ async function fetchAndStoreLikes(shortcode, client_id = null, snapshotWindow = 
       client_id: client_id || shortcode,
     });
   }
+  return status || { shortcode, complete: false, reason: 'unknown_fetch_status' };
 }
 
 /**
@@ -185,9 +194,10 @@ export async function handleFetchLikesInstagram(waClient, chatId, client_id, opt
     });
 
     let sukses = 0, gagal = 0;
+    const statuses = [];
     for (const r of rows) {
       try {
-        await fetchAndStoreLikes(r.shortcode, client_id, snapshotWindow);
+        statuses.push(await fetchAndStoreLikes(r.shortcode, client_id, snapshotWindow));
         sukses++;
       } catch (err) {
         sendDebug({
@@ -203,9 +213,10 @@ export async function handleFetchLikesInstagram(waClient, chatId, client_id, opt
     if (waClient && chatId) {
       await waClient.sendMessage(
         chatId,
-        `✅ Selesai fetch likes IG client ${client_id}. Berhasil: ${sukses}, Gagal: ${gagal}`
+        `Selesai fetch likes IG client ${client_id}. Tersimpan: ${sukses}, Gagal: ${gagal}, Belum lengkap: ${statuses.filter(s => !s.complete).length}`
       );
     }
+    return { stored: sukses, failed: gagal, partial: statuses.filter(s => !s.complete).length, statuses };
   } catch (err) {
     if (waClient && chatId) {
       await waClient.sendMessage(
@@ -218,5 +229,6 @@ export async function handleFetchLikesInstagram(waClient, chatId, client_id, opt
       msg: (err && err.message) || String(err),
       client_id: client_id || null,
     });
+    return { stored: 0, failed: 1, partial: 0, statuses: [], error: err.message };
   }
 }

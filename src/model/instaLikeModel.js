@@ -246,7 +246,7 @@ export async function hasUserLikedBetween(
 
   const queryText = `
     SELECT COUNT(DISTINCT p.shortcode) AS total_activity
-    FROM insta_like l
+    FROM insta_attendance l
     JOIN insta_post p ON p.shortcode = l.shortcode
     ${clientParamIndex ? 'JOIN insta_post_clients pc ON pc.shortcode = p.shortcode' : ''}
     JOIN LATERAL (
@@ -502,6 +502,22 @@ export async function getRekapLikesByClient(
     `;
   }
 
+  // Merge active/legacy aliases BEFORE counting distinct posts, including mixed like/comment evidence.
+  likeCountsSelect = `
+    SELECT accounts.user_id, COUNT(DISTINCT vl.shortcode) AS jumlah_like
+    FROM (
+      SELECT u2.user_id,u2.client_id,lower(replace(trim(coalesce(u2.insta,'')),'@','')) AS username FROM "user" u2
+      UNION
+      SELECT u2.user_id,u2.client_id,lower(replace(trim(usa.username),'@','')) AS username
+      FROM "user" u2 JOIN user_social_accounts usa ON usa.user_id=u2.user_id
+      WHERE lower(usa.platform)='instagram' AND usa.is_active=true
+    ) accounts
+    JOIN valid_likes vl ON vl.username=accounts.username
+      ${userClientParamIdx !== null && matchLikeClientId ? 'AND lower(accounts.client_id)=lower(vl.client_id)' : ''}
+    WHERE accounts.username<>'' GROUP BY accounts.user_id
+  `;
+  likeJoin = 'lc.user_id = u.user_id';
+
   if (resolvedUserRole || sharedRoleParamIdx) {
     const roleIdx = sharedRoleParamIdx ?? addParam(resolvedUserRole);
     const roleFilterCondition = `EXISTS (
@@ -538,7 +554,7 @@ export async function getRekapLikesByClient(
         p.created_at,
         pc.client_id,
         lower(replace(trim(lk.username), '@', '')) AS username
-      FROM insta_like l
+      FROM insta_attendance l
       JOIN insta_post p ON p.shortcode = l.shortcode
       ${postClientJoin}
       ${postRegionalJoinLikes}
@@ -605,4 +621,13 @@ export async function getRekapLikesByClient(
   const totalKonten = parseInt(postRows[0]?.total_post || '0', 10);
 
   return { rows, totalKonten };
+}
+
+/** Attendance only: union of actual likes and observed comment usernames. Raw likes API stays unchanged. */
+export async function getAttendanceUsernamesByShortcode(shortcode) {
+  const { rows } = await query('SELECT likes FROM insta_attendance WHERE shortcode = $1', [shortcode]);
+  let payload = rows[0]?.likes || [];
+  if (typeof payload === 'string') { try { payload = JSON.parse(payload); } catch { payload = []; } }
+  if (!Array.isArray(payload)) return [];
+  return [...new Set(payload.map(value => normalizeLikeUsername(typeof value === 'object' ? value?.username : value)).filter(Boolean))];
 }
