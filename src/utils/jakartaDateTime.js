@@ -1,8 +1,15 @@
-const JAKARTA_TIME_ZONE = 'Asia/Jakarta';
+import {
+  JAKARTA_TIMEZONE,
+  getJakartaNow,
+  formatJakartaDate,
+  formatJakartaTime,
+  toJakartaDateKey,
+} from "./jakartaTime.js";
+
 const JAKARTA_UTC_OFFSET = '+07:00';
 
 const JAKARTA_PARTS_FORMATTER = new Intl.DateTimeFormat('en-US', {
-  timeZone: JAKARTA_TIME_ZONE,
+  timeZone: JAKARTA_TIMEZONE,
   weekday: 'short',
   year: 'numeric',
   month: '2-digit',
@@ -39,7 +46,7 @@ export function formatJakartaIsoTimestamp(baseDate = new Date()) {
   return `${String(parts.year).padStart(4, '0')}-${String(parts.month).padStart(2, '0')}-${String(parts.day).padStart(2, '0')}T${String(parts.hour).padStart(2, '0')}:${String(parts.minute).padStart(2, '0')}:${String(parts.second).padStart(2, '0')}.${milliseconds}${JAKARTA_UTC_OFFSET}`;
 }
 
-export function getJakartaNowParts(baseDate = new Date()) {
+export function getJakartaNowParts(baseDate = getJakartaNow()) {
   const date = toDate(baseDate);
   if (Number.isNaN(date.getTime())) {
     return {
@@ -72,18 +79,14 @@ export function getJakartaNowParts(baseDate = new Date()) {
   };
 }
 
-export function formatJakartaDate(baseDate = new Date(), locale = 'id-ID', options = {}) {
-  return toDate(baseDate).toLocaleDateString(locale, {
-    timeZone: JAKARTA_TIME_ZONE,
-    ...options,
-  });
-}
+const JAKARTA_TIME_ZONE = JAKARTA_TIMEZONE;
 
-export function formatJakartaTime(baseDate = new Date(), locale = 'id-ID', options = {}) {
-  return toDate(baseDate).toLocaleTimeString(locale, {
-    timeZone: JAKARTA_TIME_ZONE,
-    ...options,
-  });
-}
-
-export { JAKARTA_TIME_ZONE, JAKARTA_UTC_OFFSET };
+export {
+  JAKARTA_TIME_ZONE,
+  JAKARTA_UTC_OFFSET,
+  JAKARTA_TIMEZONE,
+  getJakartaNow,
+  formatJakartaDate,
+  formatJakartaTime,
+  toJakartaDateKey,
+};
